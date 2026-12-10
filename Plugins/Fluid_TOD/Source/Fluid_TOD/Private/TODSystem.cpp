@@ -29,7 +29,10 @@ namespace
 			|| HasChangedNoticeably(NewValue.A, OldValue.A, AbsEpsilon);
 	}
 
-	constexpr float EpsIntensityLarge = 0.01f;  // Sun/Moon Intensity
+	constexpr float EpsIntensitySun = 0.01f;     // Sun Intensity (lux, typically 1-150000)
+	// Moon Intensity is usually 0.05-10 lux: an absolute step of 0.01 would be 2-20% of the value
+	// and make moonrise/moonset fades visibly step, so the moon uses a much finer absolute epsilon.
+	constexpr float EpsIntensityMoon = 0.0005f;
 	constexpr float EpsAngleDeg = 0.001f;       // Source Angle / Soft Angle
 	constexpr float EpsUnitScale = 0.0001f;     // multipliers/corrections around 0-1 (density, falloff, indirect, ...)
 	constexpr float EpsColor = 0.0008f;         // per color channel
@@ -67,11 +70,11 @@ namespace
 	// Pushes Sun/Moon directional light values, skipping setters whose value did not change
 	// noticeably. SetLightSourceAngle/SoftAngle/IndirectLightingIntensity re-create the light
 	// proxy (MarkRenderStateDirty) on every change, so filtering them matters.
-	void ApplyDirectionalLight(UDirectionalLightComponent* Light, const FTODSunMoonSettings& Target, FTODSunMoonSettings& Cache, bool& bInitialized)
+	void ApplyDirectionalLight(UDirectionalLightComponent* Light, const FTODSunMoonSettings& Target, FTODSunMoonSettings& Cache, bool& bInitialized, float IntensityEpsilon)
 	{
 		const bool bForce = !bInitialized;
 
-		if (bForce || HasChangedNoticeably(Target.Intensity, Cache.Intensity, EpsIntensityLarge))
+		if (bForce || HasChangedNoticeably(Target.Intensity, Cache.Intensity, IntensityEpsilon))
 		{
 			Light->SetIntensity(Target.Intensity);
 			Cache.Intensity = Target.Intensity;
@@ -456,13 +459,13 @@ void FTODSystem::UpdateTOD(ATODManager* Owner, float CurrentTime)
 	// Sun
 	if (IsValid(Owner->SunLightComponent))
 	{
-		ApplyDirectionalLight(Owner->SunLightComponent, Sun, AppliedState.Sun, AppliedState.bSunInitialized);
+		ApplyDirectionalLight(Owner->SunLightComponent, Sun, AppliedState.Sun, AppliedState.bSunInitialized, EpsIntensitySun);
 	}
 
 	// Moon
 	if (IsValid(Owner->MoonLightComponent))
 	{
-		ApplyDirectionalLight(Owner->MoonLightComponent, Moon, AppliedState.Moon, AppliedState.bMoonInitialized);
+		ApplyDirectionalLight(Owner->MoonLightComponent, Moon, AppliedState.Moon, AppliedState.bMoonInitialized, EpsIntensityMoon);
 	}
 
 	// Sky Light

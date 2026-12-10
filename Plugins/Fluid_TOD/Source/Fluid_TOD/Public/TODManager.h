@@ -79,7 +79,7 @@ public:
     /** Start Time shown as HH:MM. */
     UPROPERTY(VisibleAnywhere, Category = "Fluid TOD|Time",
         meta = (DisplayName = "Start Time (HH:MM)", DisplayPriority = "1"))
-    FString StartTimeDisplay = TEXT("12 : 00");
+    FString StartTimeDisplay = TEXT("12:00");
 
     /** Time of day (hours, 0-24) when the game starts. Also the time previewed in the editor viewport. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Time",
@@ -187,12 +187,12 @@ public:
     /** Sunrise time calculated from Latitude, Longitude and Season. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fluid TOD|Sun & Moon Path",
         meta = (DisplayName = "Sunrise (HH:MM)"))
-    FString SunriseTime = TEXT("05 : 00");
+    FString SunriseTime = TEXT("05:00");
 
     /** Sunset time calculated from Latitude, Longitude and Season. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fluid TOD|Sun & Moon Path",
         meta = (DisplayName = "Sunset (HH:MM)"))
-    FString SunsetTime = TEXT("17 : 00");
+    FString SunsetTime = TEXT("17:00");
 
     FRotator MoonLocalRotationOffset = FRotator(0.0f, 180.0f, 0.0f);
 
@@ -238,6 +238,15 @@ private:
     // Properties: Post Process
     // =========================================================================
 public:
+    /**
+     * Eases the cross-fade between two Time Slot Post Process Volumes (slow at both ends, faster in
+     * the middle) so grading follows the lighting curves more naturally. The start and end values are
+     * unchanged; off = linear blend.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Fluid TOD|Post Process",
+        meta = (DisplayName = "Smooth Post Process Blend"))
+    bool bSmoothPostProcessBlend = true;
+
     /** Exposure offset (EV) over the day, added to the blended Post Process Exposure Compensation. X: hour (0-24). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Post Process",
         meta = (DisplayName = "Exposure Offset (EV)"))
@@ -450,6 +459,11 @@ private:
     // =========================================================================
 public:
     float LastEvaluatedTime = -1.0f;
+
+    // Set by a user edit in the Details panel; the next bake may then show editor notifications
+    // about the data (e.g. duplicate times). Bakes from construction, undo, preset load or the
+    // console only write to LogFluidTOD. Reset at the end of every bake. Not serialized.
+    bool bNotifyOnNextBake = false;
     float CachedMoonMeshRadius = -1.0f;
     FTODSunMoonSettings CachedSun;
     FTODMoonSettings CachedMoon;
@@ -619,5 +633,8 @@ private:
 
     // Snapshot of TOD_DataArray taken right before a Time Slot edit (used to revert invalid times).
     TArray<FTODMasterData> PreEditTOD_DataArray;
+
+    // True once the "actor is kept at the world origin" notice was shown for this actor.
+    bool bOriginSnapNotified = false;
 #endif
 };

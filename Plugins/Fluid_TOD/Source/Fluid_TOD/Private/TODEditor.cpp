@@ -303,11 +303,21 @@ void FTODEditor::LoadSelectedPreset(ATODManager* Owner)
 		const FText Message = FText::Format(
 			LOCTEXT("PresetOrphanedPPV",
 				"Preset applied. The Post Process Volume previously assigned at {0}h could not be re-linked "
-				"(the preset has no slot at that exact hour). Reassign it if needed."),
+				"(the preset has no slot at that exact hour). Reassign it if needed, or press Ctrl+Z to undo."),
 			FText::FromString(FString::Join(OrphanedTimes, TEXT(", "))));
 
 		UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Message.ToString());
 		FluidTODEditorPrivate::Notify(Message, SNotificationItem::CS_None, 6.0f);
+	}
+	else if (FluidTODEditorPrivate::ShouldTransact(Owner))
+	{
+		// Only in the editor world, where the transaction above makes the apply undoable.
+		// Throttled because the Control Panel may apply the same preset twice in one click
+		// (property change + explicit Load call).
+		FluidTOD::ShowThrottledNotification(
+			FText::Format(LOCTEXT("PresetApplied", "Applied preset '{0}'. Press Ctrl+Z to undo."),
+				FText::FromString(Owner->LoadPreset->GetName())),
+			TEXT("FluidTOD.PresetApplied"), 2.0f, 3.0f);
 	}
 #endif
 }

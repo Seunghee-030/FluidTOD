@@ -114,6 +114,7 @@ Time Slots are in **Fluid TOD|Time Slots** > **Time Slots** [`TOD_DataArray`]. E
   (they are calculated from the neighbouring slots; add a 0:00 slot to control them), keys whose time you
   drag sideways (the hour comes from the slot's *Time (h)*), and keys forced to 0 by **Directional Light Mode**
   (for example the sun intensity of a *Moon Only* slot; the slot keeps its own value).
+  When a key snaps back, a short notification in the editor tells you which of these cases applies.
 - **Intensity is in lux** for both the sun and the moon, so the slider covers sun values (up to 150000).
   For the moon, type the value directly (typical moonlight: 0.1–10 lux).
 
@@ -170,6 +171,10 @@ between, set it back to 1 yourself.
 volume (the previous slot's volume for the first half of the transition, the next slot's volume for the second
 half), then smoothly interpolates the numeric settings listed below.
 
+By default the blend eases in and out (slow near each slot's hour, faster in between) so post process changes
+follow the lighting curves. The values at each slot's hour are unchanged. To get a linear blend instead, turn off
+**Smooth Post Process Blend** [`bSmoothPostProcessBlend`] under **Fluid TOD|Post Process** (advanced options).
+
 | Blended smoothly | Switches at the midpoint between slots | Not supported |
 |---|---|---|
 | Exposure: min/max brightness, exposure bias (compensation), speed up/down | Color grading LUT | Settings of volumes not assigned to any slot |
@@ -215,7 +220,7 @@ brackets; you can search for either name.
 | **Is Time In State** [`IsTimeInState`] | True if the given hour falls in the given state. |
 | **Toggle Time Pause** [`ToggleTimePause`] | Pauses or resumes the passing of time. |
 | **Set Time Paused** [`SetTimePaused`] | Pauses (true) or resumes (false) time. A pause from *Target Cinematics* is separate and is not affected. |
-| **Format Time (HH:MM)** [`GetFormattedTimeAsString`] | Converts an hour such as 18.5 to the text `18 : 30`. |
+| **Format Time (HH:MM)** [`GetFormattedTimeAsString`] | Converts an hour such as 18.5 to the text `18:30`. |
 
 Also available:
 
@@ -331,7 +336,7 @@ can make some hours pass faster than others.
 
 **The actor jumps back to the world origin when I move it.**
 This is intended. Fluid TOD always sits at the world origin. The sky follows the camera automatically,
-so you don't need to move it.
+so you don't need to move it. The editor shows a notification the first time this happens.
 
 **The level is marked as modified (unsaved) after I only previewed a time.**
 Dragging **Start Time** in the editor previews that hour, and the value is saved with the level as the game's start
@@ -357,7 +362,13 @@ drift apart over time. Multiplayer time sync is not included in 1.0.
 - Sequencer: event tracks only; time of day can't be keyed as a continuous track.
 - Presets store Time Slots only (not Post Process Volume links, sun path, speed or correction curves).
 - The curve editor can move existing keys but can't add keys; add a Time Slot instead.
-- Non-numeric post process settings switch at the midpoint instead of blending.
+- Non-numeric post process settings switch at the midpoint instead of blending. In particular, a different
+  color grading LUT or exposure method (for example Manual vs. Auto Exposure Histogram) between two slots changes
+  in one frame at the midpoint. Use the same LUT and exposure method in every assigned volume.
+- The sun and moon share one Intensity slider range (up to 150000 lux, sized for the sun). Moon values
+  (0.1–10 lux) are easiest to type directly.
+- Time of day can't be keyed on a Sequencer track; drive it with event tracks or Blueprint (see [section 8](#8-sequencer)).
+- Selecting a preset in **Active Preset** applies it immediately (there is no separate Apply button). Press Ctrl+Z to undo.
 
 **Support**
 Contact: https://linktr.ee/SeungheeLee

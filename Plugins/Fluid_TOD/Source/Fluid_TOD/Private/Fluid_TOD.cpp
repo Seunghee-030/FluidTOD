@@ -21,6 +21,36 @@ DEFINE_LOG_CATEGORY(LogFluidTOD);
 
 #define LOCTEXT_NAMESPACE "FFluid_TODModule"
 
+#if WITH_EDITOR
+bool FluidTOD::ShowThrottledNotification(const FText& Message, FName ThrottleKey, float ThrottleSeconds, float ExpireDuration)
+{
+	if (!GIsEditor || IsRunningCommandlet())
+	{
+		return false;
+	}
+
+	if (!ThrottleKey.IsNone())
+	{
+		static TMap<FName, double> LastShownTimes;
+
+		const double Now = FPlatformTime::Seconds();
+		if (const double* LastShown = LastShownTimes.Find(ThrottleKey))
+		{
+			if (Now - *LastShown < static_cast<double>(ThrottleSeconds))
+			{
+				return false;
+			}
+		}
+		LastShownTimes.Add(ThrottleKey, Now);
+	}
+
+	FNotificationInfo Info(Message);
+	Info.ExpireDuration = ExpireDuration;
+	FSlateNotificationManager::Get().AddNotification(Info);
+	return true;
+}
+#endif
+
 void FFluid_TODModule::StartupModule()
 {
 #if WITH_EDITOR

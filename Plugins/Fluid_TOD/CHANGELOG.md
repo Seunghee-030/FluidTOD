@@ -14,6 +14,12 @@ First public release on Fab (Unreal Engine 5.8, Win64).
 - `FluidTOD.*` console commands (non-Shipping builds).
 - Blueprint API, gameplay states and Sequencer pause/override options.
 - Demo map `L_FluidTOD` and Quick Start guide (`Docs/QuickStart.md`).
+- **Smooth Post Process Blend** (`bSmoothPostProcessBlend`, Fluid TOD|Post Process, advanced, on by default):
+  eases the post process cross-fade between slots. Values at each slot's hour and the midpoint switch are unchanged;
+  turn it off for the previous linear blend.
+- Editor notifications that explain why a dragged curve key snapped back (0:00/24:00 keys without a 0:00 slot,
+  keys masked by Directional Light Mode, sideways drags), that a preset was applied (Ctrl+Z to undo), and that the
+  actor was moved back to the world origin.
 
 ### Changed
 - Details panel reorganized under `Fluid TOD|...` categories with English tooltips, display names, units and slider ranges.
@@ -26,6 +32,11 @@ First public release on Fab (Unreal Engine 5.8, Win64).
 - Console commands renamed to `FluidTOD.*` and compiled out of Shipping builds. The short `Tod`, `Tod.Jump`,
   `Tod.Pause`, `Tod.Reverse` and `Tod.Bake` aliases are kept throughout 1.x.
 - Log messages use the `LogFluidTOD` category.
+- **Format Time (HH:MM)** now returns `18:30` instead of `18 : 30` (also the Start Time, Sunrise and Sunset displays).
+- Duplicate-time warnings from rebuilding the curves are shown as a notification only after your own Details edit;
+  rebuilds caused by loading, undo, preset apply or the console only write to the Output Log (`LogFluidTOD`).
+  Repeated editor notifications are throttled (at most one of each kind every 2 seconds).
+- Moving the actor in the editor rebuilds the curves once when the move is finished, not on every drag step.
 - Internal helper functions are no longer exposed to Blueprint; editor helper nodes moved to `Fluid TOD|Advanced`.
 
 ### Fixed
@@ -38,5 +49,6 @@ First public release on Fab (Unreal Engine 5.8, Win64).
 - Time no longer stops in packaged builds when the Speed Over Day curve is empty.
 - A pause set by the user is no longer cleared when a Target Cinematics sequence starts or stops.
 - Sun and moon lights no longer re-create their render state every frame.
+- Moonrise and moonset fades no longer step at low moon intensities (finer change threshold for the moon light).
 - The Control Panel tab is focused instead of duplicated, and a missing panel asset is reported.
 
