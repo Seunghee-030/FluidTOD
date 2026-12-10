@@ -246,7 +246,7 @@ void FTODEditor::LoadSelectedPreset(ATODManager* Owner)
 
 	auto NormalizeForMatch = [](float Time)
 		{
-			return FMath::IsNearlyEqual(Time, 24.0f, KINDA_SMALL_NUMBER) ? 0.0f : Time;
+			return FMath::IsNearlyEqual(Time, 24.0f, UE_KINDA_SMALL_NUMBER) ? 0.0f : Time;
 		};
 
 	TArray<FExistingPPVEntry> ExistingPPVs;
@@ -272,7 +272,7 @@ void FTODEditor::LoadSelectedPreset(ATODManager* Owner)
 		{
 			if (bConsumed[i]) continue;
 
-			if (FMath::IsNearlyEqual(ExistingPPVs[i].Time, NewTime, KINDA_SMALL_NUMBER))
+			if (FMath::IsNearlyEqual(ExistingPPVs[i].Time, NewTime, UE_KINDA_SMALL_NUMBER))
 			{
 				NewData.PPV = ExistingPPVs[i].PPV;
 				bConsumed[i] = true;

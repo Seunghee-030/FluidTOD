@@ -52,7 +52,7 @@ are under the **Fluid TOD** category of the actor's Details panel.
    *Exponential Height Fog* and any *unbound* Post Process Volume. Fluid TOD brings its own versions of these,
    and duplicates make the scene look wrong (for example, two suns).
    *(screenshot: Outliner before/after, with the default lighting actors deleted and BP_Fluid_TOD_System added)*
-4. **Open the Control Panel.** Go to **Window > Fluid TOD > Fluid TOD Control Panel**. Use it to preview the
+4. **Open the Control Panel.** Go to **Window > Fluid TOD > Control Panel**. Use it to preview the
    time of day and to apply or save presets.
    *(screenshot: Window menu > Fluid TOD submenu, and the Control Panel docked next to the viewport)*
 5. **Try it in play mode.** Press **Play**, press the `~` key to open the console, and type:
@@ -76,7 +76,7 @@ several Time Slots, and a Post Process Volume per slot.
 Things to try in the demo map:
 
 - Select the **BP_Fluid_TOD_System** actor and drag **Start Time** in the Details panel. The viewport previews that hour.
-- Open the Control Panel (**Window > Fluid TOD > Fluid TOD Control Panel**) and scrub the time slider.
+- Open the Control Panel (**Window > Fluid TOD > Control Panel**) and scrub the time slider.
 - Press **Play** and use the console commands in [section 9](#9-console-commands).
 
 *(screenshot: demo map at golden hour with the Details panel showing the Time Slots array)*
@@ -92,9 +92,9 @@ Time Slots are in **Fluid TOD|Time Slots** > **Time Slots** [`TOD_DataArray`]. E
 
 | Field | What it does |
 |---|---|
-| **Name** | A label for you, for example "Golden Hour". Shown as the array element title. |
-| **Time** | Hour of the day, from 0 to 24 (decimal: 6.5 = 6:30). Two slots can't share the same time; if you enter a time that is already used, the new slot is moved slightly later and you are notified. |
-| **Directional Light Mode** [`ActiveLightMode`] | **Sun Only**, **Moon Only** or **Sun + Moon**. In *Sun Only* the moon intensity is 0 for this slot; in *Moon Only* the sun intensity is 0. Colors and angles of the inactive light still blend toward neighbouring slots. |
+| **Slot Name** [`Name`] | A label for you, for example "Golden Hour". Shown with the hour as the array element title. |
+| **Time (h)** [`Time`] | Hour of the day, from 0 to 24 (decimal: 6.5 = 6:30). 0 and 24 are the same time. Two slots can't share the same time: if you type a time that is already used, your input is reverted and you are notified. A newly added slot starts as a copy of its neighbour and is placed 0.1 h after it. |
+| **Directional Light Mode** [`ActiveLightMode`] | **Sun Only**, **Moon Only** or **Sun + Moon (Blend)**. In *Sun Only* the moon intensity, moon disc scale/emissive and glow are 0 for this slot; in *Moon Only* the sun intensity is 0. Colors and angles of the inactive light still blend toward neighbouring slots. |
 | **Sun** / **Moon** | Intensity, source angle, soft angle, indirect intensity, light color. The moon also has its disc scale, emissive intensity and glow. |
 | **Sky Light** | Intensity, color, indirect and volumetric scattering intensity, sky dome texture and star brightness. |
 | **Height Fog** | Density, height falloff, inscattering color, directional inscattering color. |
@@ -105,9 +105,9 @@ Time Slots are in **Fluid TOD|Time Slots** > **Time Slots** [`TOD_DataArray`]. E
 
 - **Add a slot at 0:00 (midnight).** It gives you direct control over the night look and makes the blend
   across midnight predictable. All shipped presets include one.
-- Time Slots are kept sorted by time automatically.
+- The order of slots in the array doesn't matter: they are sorted by time when the curves are built.
 - To change the look at a given hour, edit the slot's values. The viewport updates immediately.
-- The baked curves (**Baked Curves** [`CurveData`] under **Fluid TOD|Advanced**) are generated from the slots.
+- The baked curves (**Baked Curves (auto-generated)** [`CurveData`] under **Fluid TOD|Time Slots**) are generated from the slots.
   You can drag existing keys in the curve editor and the change is written back to the matching slot,
   but you can't add new keys there. To add a key, add a Time Slot.
 
@@ -154,10 +154,11 @@ Notes:
 Each Time Slot can point to a **Post Process Volume** in the level. Fluid TOD reads those volumes as data
 sources and writes the blended result into its own internal post process component.
 
-**What Fluid TOD does to the volumes you assign:** it sets them to *Enabled*, *Unbound*, *Priority 1* and
-**Blend Weight 0**. Blend Weight 0 means the volume itself no longer affects the image; only the blended result
-from Fluid TOD does. If you remove a volume from all slots and want to use it on its own again, set its
-Blend Weight back to 1.
+**What Fluid TOD does to the volumes you assign:** when the curves are rebuilt it sets their **Blend Weight to 0**
+(only if it is not 0 already; recorded for Ctrl+Z in the editor). Nothing else on the volume is changed. Blend Weight 0
+means the volume itself no longer affects the image; only the blended result from Fluid TOD does. If you remove a
+volume from all slots during the same editor session, its Blend Weight is set back to 1. If the level was closed in
+between, set it back to 1 yourself.
 
 **How the blend works between two slots:** Fluid TOD starts from a full copy of the settings of the **nearer**
 volume (the previous slot's volume for the first half of the transition, the next slot's volume for the second
@@ -165,21 +166,22 @@ half), then smoothly interpolates the numeric settings listed below.
 
 | Blended smoothly | Switches at the midpoint between slots | Not supported |
 |---|---|---|
-| Exposure: min/max brightness, exposure bias (compensation), speed up/down | Color grading LUT | Per-slot Post Process Materials blending (they switch, not fade) |
-| Bloom: intensity, threshold, size scale, convolution intensity, Bloom 1–3 sizes | Blendables / Post Process Materials | Settings of volumes not assigned to any slot |
-| White balance: temperature, tint | All method and mode enums (exposure method, bloom method, tonemapper options, etc.) | |
-| Color grading: saturation, contrast, gamma, gain, offset (global, shadows, midtones, highlights), shadows/highlights ranges, blue correction, expand gamut, tone curve amount, scene color tint | Textures (bloom dirt mask, lens flare bokeh shape, film grain texture, etc.) | |
-| Film: slope, toe, shoulder, black clip, white clip | Booleans and any setting not listed in the left column | |
+| Exposure: min/max brightness, exposure bias (compensation), speed up/down | Color grading LUT | Settings of volumes not assigned to any slot |
+| Bloom: intensity, threshold, size scale, convolution intensity, Bloom 1–6 sizes and tints | All method and mode enums (exposure method, bloom method, tonemapper options, etc.) | |
+| White balance: temperature, tint | Textures (bloom dirt mask, lens flare bokeh shape, film grain texture, etc.) | |
+| Color grading: saturation, contrast, gamma, gain, offset (global, shadows, midtones, highlights), shadows/highlights ranges, blue correction, expand gamut, tone curve amount, scene color tint | Booleans and any setting not listed in the left column | |
+| Film: slope, toe, shoulder, black clip, white clip | | |
 | Local exposure: highlight/shadow contrast, detail strength, middle grey bias | | |
 | Lens: vignette, film grain (all intensity bands), chromatic aberration, lens flare intensity/tint/threshold/bokeh size | | |
-| Lighting: ambient occlusion intensity, indirect lighting intensity and color, motion blur amount | | |
+| Lighting: ambient occlusion (intensity, radius, bias, power, fade), indirect lighting intensity and color, motion blur amount/max, screen space reflection intensity | | |
+| Post Process Materials (Blendables): cross-faded by weight (the previous volume's materials fade out while the next volume's fade in) | | |
 | Lumen: scene lighting quality, scene detail | | |
 | Depth of field: focal distance, f-stop, min f-stop, sensor width, depth blur amount/radius | | |
 
 A setting is blended only if it is enabled (its override checkbox is ticked) in at least one of the two volumes.
 If only one volume enables it, the other volume uses the same value, so it holds steady.
 
-If only one slot has a volume, its settings are used as-is all day.
+If only one slot has a volume, its settings are used as-is all day (the correction curves below still apply).
 
 **Post process correction curves.** Under **Fluid TOD|Post Process**, four curves adjust the blended result over
 the day: *Exposure Offset (EV)* (added to exposure bias), *Bloom Multiplier*, *White Temp Offset* (Kelvin, added)
@@ -197,20 +199,21 @@ brackets; you can search for either name.
 
 | Node | Purpose |
 |---|---|
-| **Set Time of Day** [`SetCurrentTime`] | Jump to an hour (0–24). Values outside the range wrap around (25 becomes 1). |
-| **Get Time of Day** [`GetCurrentTime`] | Current hour as a float (0–24). |
+| **Set Time of Day (Hours)** [`SetCurrentTime`] | Jump to an hour (0–24). Values outside the range wrap around (25 becomes 1). |
+| **Get Time of Day (Hours)** [`GetCurrentTime`] | Current hour as a float (0–24). |
 | **Get Current TOD State** [`GetCurrentTODState`] | Gameplay state (Day, Night, Dawn, ...) at a given hour. Pass *Get Time of Day* as the input for "now". |
 | **Is Time In State** [`IsTimeInState`] | True if the given hour falls in the given state. |
 | **Toggle Time Pause** [`ToggleTimePause`] | Pauses or resumes the passing of time. |
-| **Format Time** [`GetFormattedTimeAsString`] | Converts an hour such as 18.5 to the text `18:30`. |
+| **Set Time Paused** [`SetTimePaused`] | Pauses (true) or resumes (false) time. A pause from *Target Cinematics* is separate and is not affected. |
+| **Format Time (HH:MM)** [`GetFormattedTimeAsString`] | Converts an hour such as 18.5 to the text `18 : 30`. |
 
 Also available:
 
 - **On TOD Data Changed** [`OnTODDataChanged`]: event dispatcher fired when the slot data changes.
 - **On Update Custom Materials** [`OnUpdateCustomMaterials`]: implementable event called with the current time,
   for driving your own material parameters.
-- **Get Sun Intensity** / **Get Moon Intensity** at a given hour, and **Set Material Scalar/Vector By Name**
-  for the sky dome or moon material.
+- **Get Sun Intensity** / **Get Moon Intensity** at a given hour (in **Fluid TOD|Advanced**), and
+  **Set Material Scalar/Vector By Name** (in **Fluid TOD|Material**) for the sky dome or moon material.
 
 Nodes in **Fluid TOD|Advanced** (for example *Find Components*, *Update TOD*, *Get Final Speed*) are used by the
 shipped Blueprints. You normally don't need to call them.
@@ -231,7 +234,8 @@ In 1.0, Sequencer controls Fluid TOD in two ways:
 
 1. **Pause or freeze the sky while a sequence plays.** In **Fluid TOD|Sequencer** > **Target Cinematics**, add an
    entry and pick the *Level Sequence Actor*:
-   - **Pause Time** [`bPauseTime`]: the clock stops while the sequence plays and resumes after.
+   - **Pause Time** [`bPauseTime`]: the clock stops while the sequence plays and resumes after. A pause you set
+     yourself (console or *Set Time Paused*) is kept when the sequence ends.
    - **Override Visuals** [`bOverrideVisuals`]: Fluid TOD stops updating the lights and sky while the sequence
      plays, so you can animate the lights yourself in the sequence.
 2. **Jump to a time with an event track.** Add an *Event Track* to your sequence, add a key, and in the event
@@ -283,7 +287,7 @@ tags on the matching components. Add tags in the component's Details panel under
 | *(no tag)* | Sky Atmosphere | Found by class. Keep only one. | Atmosphere doesn't change. |
 
 Type the tags exactly as shown (spelling matters; spaces are not allowed). If a tag is missing, a warning naming the missing
-tags is written to the **Output Log** (category `LogFluidTOD`) and Map Check.
+tags is written to the **Output Log** (category `LogFluidTOD`), and in the editor a notification is shown.
 
 *(screenshot: BP_Fluid_TOD_System component hierarchy with the Component Tags field visible)*
 
@@ -324,7 +328,7 @@ Dragging **Start Time** in the editor previews that hour, and the value is saved
 hour. Set it back to the hour you want the game to start at before saving.
 
 **A post process effect pops during a transition.**
-LUTs, post process materials, textures and method settings can't be blended, so they switch at the midpoint
+LUTs, textures and method settings can't be blended, so they switch at the midpoint
 between slots. See the table in [section 6](#6-post-process-blending).
 
 **My Post Process Volume stopped working on its own.**

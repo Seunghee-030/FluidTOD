@@ -29,7 +29,7 @@ namespace
 		return FMath::IsNearlyEqual(Time, TODHours, TODBoundaryTolerance);
 	}
 
-	// 키가 없는 커브는 건드리지 않고 Default(보통 구조체 기본값)를 유지한다.
+	// A curve without keys is not evaluated; Default (usually the struct default) is kept.
 	float EvalCurveOrDefault(const FRuntimeFloatCurve& Curve, float SafeTime, float Default)
 	{
 		if (const FRichCurve* Rich = Curve.GetRichCurveConst())
@@ -63,7 +63,7 @@ namespace
 	{
 		const float BeforeMidnight = TODHours - LastTime;
 		const float Denominator = BeforeMidnight + FirstTime;
-		return (Denominator > KINDA_SMALL_NUMBER) ? FMath::Clamp(BeforeMidnight / Denominator, 0.0f, 1.0f) : 0.0f;
+		return (Denominator > UE_KINDA_SMALL_NUMBER) ? FMath::Clamp(BeforeMidnight / Denominator, 0.0f, 1.0f) : 0.0f;
 	}
 
 	// Value the curve should have at 0h / 24h when there is no 0h slot: linear interpolation
@@ -128,13 +128,13 @@ namespace
 			}
 			else if (Entries[ExistingIndex].bCameFromTwentyFour && !bCameFromTwentyFour)
 			{
-				// 0h이 24h 자리를 대체
+				// A real 0h slot replaces a slot that came from 24h
 				Entries[ExistingIndex].Data = Copy;
 				Entries[ExistingIndex].bCameFromTwentyFour = false;
 			}
 			else
 			{
-				// 예외
+				// Duplicate time: dropped
 				if (OutDroppedNames)
 				{
 					OutDroppedNames->Add(Copy.Name.IsEmpty() ? TEXT("(Unnamed)") : Copy.Name);
@@ -163,7 +163,7 @@ namespace
 		FKeyHandle FirstHandle = Rich->GetFirstKeyHandle();
 		FKeyHandle LastHandle = Rich->GetLastKeyHandle();
 
-		if (FMath::IsNearlyEqual(Rich->GetKey(FirstHandle).Value, Rich->GetKey(LastHandle).Value, KINDA_SMALL_NUMBER))
+		if (FMath::IsNearlyEqual(Rich->GetKey(FirstHandle).Value, Rich->GetKey(LastHandle).Value, UE_KINDA_SMALL_NUMBER))
 		{
 			Rich->SetKeyTangentMode(FirstHandle, RCTM_User);
 			Rich->SetKeyTangentMode(LastHandle, RCTM_User);
@@ -190,7 +190,7 @@ namespace
 		}
 	}
 
-	// 0h/24h 경계 키 InterpMode 동기화
+	// Mirror the InterpMode of the 0h key onto the 24h key
 	void MirrorBoundaryInterpMode(FRichCurve* Rich)
 	{
 		if (!Rich || Rich->GetNumKeys() < 2) return;
@@ -309,7 +309,7 @@ namespace
 		const float SafeTime = NormalizeTODTimeForBake(CurrentTime);
 		FPostProcessSettings& Settings = Owner->RuntimePPVComponent->Settings;
 
-		// 노출 보정 (가산)
+		// Exposure offset (added)
 		if (const FRichCurve* Curve = Owner->PPV_ExposureCompensationCurve.GetRichCurveConst())
 		{
 			if (Curve->GetNumKeys() > 0)
@@ -319,7 +319,7 @@ namespace
 			}
 		}
 
-		// 밝기 보정 (배율)
+		// Bloom multiplier
 		if (const FRichCurve* Curve = Owner->PPV_BrightnessCompensationCurve.GetRichCurveConst())
 		{
 			if (Curve->GetNumKeys() > 0)
@@ -329,7 +329,7 @@ namespace
 			}
 		}
 
-		// 색온도 보정 (가산)
+		// White temperature offset (added)
 		if (const FRichCurve* Curve = Owner->PPV_WhiteTempCompensationCurve.GetRichCurveConst())
 		{
 			if (Curve->GetNumKeys() > 0)
@@ -339,7 +339,7 @@ namespace
 			}
 		}
 
-		// 색감 보정 (RGBA 배율)
+		// Saturation multiplier (RGBA)
 		bool bHasColorCompensation = false;
 		for (int32 i = 0; i < 4; ++i)
 		{
@@ -491,7 +491,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	const int32 Num = ValidPPVs.Num();
 	if (Num == 0)
 	{
-		// TOD 데이터가 모두 삭제되면 런타임 PPV 리셋
+		// No slot has a PPV: reset the runtime post process component
 		Owner->RuntimePPVComponent->bEnabled = false;
 		Owner->RuntimePPVComponent->BlendWeight = 0.0f;
 		Owner->RuntimePPVComponent->Settings = FPostProcessSettings();
@@ -501,7 +501,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	// Source PPVs are read-only here. Their BlendWeight is zeroed once in RebuildPPVCache (bake),
 	// not written every frame.
 
-	// PPV 1개뿐 일 때: full copy (keeps every setting), then compensation curves.
+	// Only one PPV: full copy (keeps every setting), then compensation curves.
 	if (Num == 1)
 	{
 		const APostProcessVolume* OnlyPPV = ValidPPVs[0].PPV.Get();
@@ -675,12 +675,12 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	LERP_PPV(FilmBlackClip);
 	LERP_PPV(FilmWhiteClip);
 
-	// Lens Flare / 기타 렌즈 이펙트
+	// Lens flare / other lens effects
 	LERP_PPV(LensFlareBokehSize);
 	LERP_PPV(LensFlareThreshold);
 	LERP_COLOR_PPV(LensFlareTint);
 
-	// Film Grain 확장
+	// Film grain (extended)
 	LERP_PPV(FilmGrainIntensityShadows);
 	LERP_PPV(FilmGrainIntensityMidtones);
 	LERP_PPV(FilmGrainIntensityHighlights);
@@ -692,7 +692,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	LERP_COLOR_PPV(SceneColorTint);
 	LERP_PPV(ChromaticAberrationStartOffset);
 
-	// Color Grading 경계값 / 기타
+	// Color grading ranges / misc
 	LERP_PPV(ColorCorrectionShadowsMax);
 	LERP_PPV(ColorCorrectionHighlightsMin);
 	LERP_PPV(ColorCorrectionHighlightsMax);
@@ -700,7 +700,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	LERP_PPV(ExpandGamut);
 	LERP_PPV(ToneCurveAmount);
 
-	// Bloom 커널 (Standard 방식)
+	// Bloom kernel (Standard method)
 	LERP_PPV(Bloom1Size);
 	LERP_PPV(Bloom2Size);
 	LERP_PPV(Bloom3Size);
@@ -714,7 +714,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	LERP_COLOR_PPV(Bloom5Tint);
 	LERP_COLOR_PPV(Bloom6Tint);
 
-	// Ambient Occlusion 세부값
+	// Ambient occlusion details
 	LERP_PPV(AmbientOcclusionRadius);
 	LERP_PPV(AmbientOcclusionStaticFraction);
 	LERP_PPV(AmbientOcclusionBias);
@@ -725,10 +725,10 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	// Screen Space Reflection
 	LERP_PPV(ScreenSpaceReflectionIntensity);
 
-	// Local Exposure 추가값
+	// Local exposure (extra)
 	LERP_PPV(LocalExposureBlurredLuminanceBlend);
 
-	// Motion Blur 추가값
+	// Motion blur (extra)
 	LERP_PPV(MotionBlurMax);
 
 #undef LERP_PPV
@@ -789,7 +789,7 @@ void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 	}
 
 	// Curves are about to change: the next UpdateTOD must re-evaluate even at the same time.
-	// (FindComponents() below also calls FTODSystem::InvalidateEvaluationCache().)
+	// (ATODManager::BakeTODCurves() also resets the applied-state cache after this returns.)
 	Owner->LastEvaluatedTime = -1.0f;
 
 	if (!Owner->CurveData)
@@ -800,7 +800,7 @@ void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 	Owner->FindComponents();
 	RebuildPPVCache(Owner);
 
-	// 구조체 내부 커브 포인터 매핑 (그래프 동기화 로직과 동일한 순서를 공유)
+	// Curve pointers inside the container (same order as the graph sync bindings)
 	TArray<FRuntimeFloatCurve*> FloatCurves = GetAllFloatCurves(Owner->CurveData);
 	TArray<FRuntimeCurveLinearColor*> ColorCurves = GetAllColorCurves(Owner->CurveData);
 
@@ -906,7 +906,7 @@ void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 		}
 	}
 
-	// InterpMode 복원
+	// Restore per-key InterpMode
 	if (Owner->bApplyPresetCurveModesOnNextBake && IsValid(Owner->LoadPreset))
 	{
 		RestoreInterpModes(Owner->CurveData, Owner->LoadPreset->CurveInterpModes);
@@ -920,7 +920,7 @@ void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 	for (FRuntimeFloatCurve* Curve : FloatCurves) { UTODCurveFunctionLibrary::SealTODCurveFor24Hours(*Curve); }
 	for (FRuntimeCurveLinearColor* Curve : ColorCurves) { UTODCurveFunctionLibrary::SealColorCurveFor24Hours(*Curve); }
 
-	// 0h/24h 경계 키 InterpMode를 동기화
+	// Keep the 0h/24h boundary keys on the same InterpMode
 	for (FRuntimeFloatCurve* Curve : FloatCurves) { MirrorBoundaryInterpMode(Curve->GetRichCurve()); }
 	for (FRuntimeCurveLinearColor* Curve : ColorCurves)
 	{
@@ -1020,7 +1020,7 @@ float FTODCurveEvaluator::GetSunIntensity(const ATODManager* Owner, float InTime
 }
 
 // ============================================================================
-// Editor 전용 코드
+// Editor-only code
 // ============================================================================
 
 #if WITH_EDITOR
@@ -1132,7 +1132,7 @@ namespace
 		return Bindings;
 	}
 
-	// 0h/24h 경계 키가 서로 다른 값일 경우
+	// Resolves 0h/24h boundary keys that ended up with different values
 	void ResolveBoundaryPair(FRichCurve* Rich, TArray<TPair<float, float>>& CurrentKeys, float OldValue)
 	{
 		const int32 LastIdx = CurrentKeys.Num() - 1;
@@ -1261,7 +1261,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 			}
 		};
 
-	// ===== Float 커브 =====
+	// ===== Float curves =====
 	for (int32 CurveIndex = 0; CurveIndex < FloatCurves.Num() && CurveIndex < FloatBindings.Num(); ++CurveIndex)
 	{
 		FRichCurve* Rich = FloatCurves[CurveIndex]->GetRichCurve();
@@ -1276,7 +1276,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 			continue;
 		}
 
-		// 0h/24h 경계 키 값·InterpMode 동기화 (real 0h slot only)
+		// Sync 0h/24h boundary key value and InterpMode (real 0h slot only)
 		if (bHasZeroHour && NumKeys >= 2)
 		{
 			int32 BoundaryDataIndex = INDEX_NONE;
@@ -1338,7 +1338,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 		bCurveAdjusted |= RefreshVirtualBoundary(*Rich, CurrentKeys);
 	}
 
-	// ===== Color 커브 =====
+	// ===== Color curves =====
 	for (int32 CurveIndex = 0; CurveIndex < ColorCurves.Num() && CurveIndex < ColorBindings.Num(); ++CurveIndex)
 	{
 		const FTODColorBinding& Binding = ColorBindings[CurveIndex];
@@ -1360,7 +1360,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 			continue;
 		}
 
-		// 0h/24h 경계 키 값·InterpMode 동기화 (real 0h slot only)
+		// Sync 0h/24h boundary key value and InterpMode (real 0h slot only)
 		if (bHasZeroHour && NumKeys >= 2)
 		{
 			int32 BoundaryDataIndex = INDEX_NONE;

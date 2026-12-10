@@ -517,7 +517,7 @@ float ATODManager::GetScaledMoonDistance() const
 		return MoonDistance;
 	}
 
-	if (CachedMoonMeshRadius <= KINDA_SMALL_NUMBER || MoonMeshReferenceRadius <= KINDA_SMALL_NUMBER)
+	if (CachedMoonMeshRadius <= UE_KINDA_SMALL_NUMBER || MoonMeshReferenceRadius <= UE_KINDA_SMALL_NUMBER)
 	{
 		return MoonDistance;
 	}

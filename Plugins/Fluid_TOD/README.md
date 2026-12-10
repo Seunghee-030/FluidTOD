@@ -10,7 +10,7 @@ between them. Presets let you reuse a look across levels, and a Control Panel le
 2. Content Browser > **Settings** > turn on **Show Plugin Content**.
 3. Drag `Fluid_TOD Content/TOD/BP/BP_Fluid_TOD_System` into your level, then delete the level's existing
    Directional Light, Sky Light, Sky Atmosphere, Exponential Height Fog and unbound Post Process Volume.
-4. **Window > Fluid TOD > Fluid TOD Control Panel** to preview the time and manage presets.
+4. **Window > Fluid TOD > Control Panel** to preview the time and manage presets.
 5. Press **Play**, open the console with `~`, and type `FluidTOD.SetTime 18`.
 
 Demo map: `Fluid_TOD Content/TOD/L_FluidTOD`.

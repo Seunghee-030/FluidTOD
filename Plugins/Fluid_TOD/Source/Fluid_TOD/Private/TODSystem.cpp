@@ -13,8 +13,8 @@
 
 namespace
 {
-	// 상대 오차(0.05%) + 최소 절대치 중 큰 값을 임계치로 사용.
-	// 임계치 이하 변화는 육안으로 구분되지 않으므로 SetXXX(-> MarkRenderStateDirty) 호출 자체를 생략한다.
+	// Threshold = max(relative error 0.05%, minimum absolute epsilon).
+	// Changes below it are not visible, so the SetXXX call (-> MarkRenderStateDirty) is skipped entirely.
 	FORCEINLINE bool HasChangedNoticeably(float NewValue, float OldValue, float AbsEpsilon)
 	{
 		const float Threshold = FMath::Max(AbsEpsilon, FMath::Abs(OldValue) * 0.0005f);
@@ -31,12 +31,12 @@ namespace
 
 	constexpr float EpsIntensityLarge = 0.01f;  // Sun/Moon Intensity
 	constexpr float EpsAngleDeg = 0.001f;       // Source Angle / Soft Angle
-	constexpr float EpsUnitScale = 0.0001f;     // 0~1 근방 배율/보정값 (density, falloff, indirect 등)
-	constexpr float EpsColor = 0.0008f;         // 색상 채널당
+	constexpr float EpsUnitScale = 0.0001f;     // multipliers/corrections around 0-1 (density, falloff, indirect, ...)
+	constexpr float EpsColor = 0.0008f;         // per color channel
 
 	// Tolerance (in hours) used to decide whether the curves must be re-evaluated for a new time.
-	// KINDA_SMALL_NUMBER hours = 0.36 s of game time, so no visible stepping even on slow days.
-	constexpr float EvalTimeTolerance = KINDA_SMALL_NUMBER;
+	// UE_KINDA_SMALL_NUMBER hours = 0.36 s of game time, so no visible stepping even on slow days.
+	constexpr float EvalTimeTolerance = UE_KINDA_SMALL_NUMBER;
 
 	enum ETODRequiredComponent : uint32
 	{
@@ -104,6 +104,13 @@ namespace
 void FTODSystem::FindComponents(ATODManager* Owner)
 {
 	if (!Owner) return;
+
+	// Store previous components (used to decide whether the applied-state cache is still valid)
+	UDirectionalLightComponent* PreviousSun = Owner->SunLightComponent;
+	UDirectionalLightComponent* PreviousMoon = Owner->MoonLightComponent;
+	USkyLightComponent* PreviousSkyLight = Owner->SkyLightComponent;
+	UExponentialHeightFogComponent* PreviousFog = Owner->FogComponent;
+	USkyAtmosphereComponent* PreviousAtmosphere = Owner->SkyAtmosphereComponent;
 
 	// Store previous meshes
 	UStaticMeshComponent* PreviousSkyDomeMesh = Owner->SkyDomeMesh;
@@ -220,12 +227,28 @@ void FTODSystem::FindComponents(ATODManager* Owner)
 		Owner->MoonLightComponent->SetAtmosphereSunLight(false);
 	}
 
+	const bool bFirstSearch = !bComponentsSearched;
 	FoundComponentMask = ComputeComponentMask(Owner);
 	bComponentsSearched = true;
 
-	// Components may have been replaced, and FindComponents runs at the start of every bake:
-	// drop both caches so the next UpdateTOD re-evaluates and re-applies everything.
-	InvalidateEvaluationCache();
+	// Only drop the caches when a component (or material instance) was actually replaced.
+	// FindComponents is BlueprintCallable and may be called often from Blueprint; invalidating
+	// unconditionally would force a full re-apply (render state re-creation) on every call.
+	// Bakes invalidate on their own (ATODManager::BakeTODCurves).
+	const bool bComponentsChanged =
+		PreviousSun != Owner->SunLightComponent ||
+		PreviousMoon != Owner->MoonLightComponent ||
+		PreviousSkyLight != Owner->SkyLightComponent ||
+		PreviousFog != Owner->FogComponent ||
+		PreviousAtmosphere != Owner->SkyAtmosphereComponent ||
+		PreviousSkyDomeMesh != Owner->SkyDomeMesh ||
+		PreviousMoonMesh != Owner->MoonMesh ||
+		PreviousMoonGlowMesh != Owner->MoonGlowMesh;
+
+	if (bFirstSearch || bComponentsChanged)
+	{
+		InvalidateEvaluationCache();
+	}
 }
 
 void FTODSystem::InvalidateEvaluationCache()
@@ -258,7 +281,7 @@ void FTODSystem::UpdateSunTimes(ATODManager* Owner)
 	const float DeclinationDeg = GetSeasonDeclinationDeg(Owner->Season);
 	const float DecRad = FMath::DegreesToRadians(DeclinationDeg);
 
-	// Hour Angle 계산
+	// Hour angle
 	const float CosHourAngle = -FMath::Tan(LatRad) * FMath::Tan(DecRad);
 
 	const float SolarNoonTime = NormalizeTime(12.0f - (Owner->Longitude / 15.0f));
@@ -267,7 +290,7 @@ void FTODSystem::UpdateSunTimes(ATODManager* Owner)
 
 	if (CosHourAngle <= -1.0f)
 	{
-		// 백야
+		// Midnight sun (polar day)
 		Owner->CalculatedSunriseTime = 0.0f;
 		Owner->CalculatedSunsetTime = 24.0f;
 		Owner->SunriseTime = TEXT("[ Midnight Sun ]");
@@ -276,7 +299,7 @@ void FTODSystem::UpdateSunTimes(ATODManager* Owner)
 	}
 	else if (CosHourAngle >= 1.0f)
 	{
-		// 극야
+		// Polar night
 		Owner->CalculatedSunriseTime = SolarNoonTime;
 		Owner->CalculatedSunsetTime = SolarNoonTime;
 		Owner->SunriseTime = TEXT("[ Polar Night ]");
@@ -290,7 +313,7 @@ void FTODSystem::UpdateSunTimes(ATODManager* Owner)
 
 	const float HalfDayHours = HourAngleDeg / 15.0f;
 
-	// 태양 남중(Longitude 반영) 기준으로 설정
+	// Relative to solar noon (includes Longitude)
 	Owner->CalculatedSunriseTime = NormalizeTime(SolarNoonTime - HalfDayHours);
 	Owner->CalculatedSunsetTime = NormalizeTime(SolarNoonTime + HalfDayHours);
 
@@ -306,7 +329,7 @@ float FTODSystem::NormalizeTime(float Time)
 	return SafeTime;
 }
 
-// 태양의 위치에 따라 Pivot 컴포넌트를 회전
+// Rotation of the pivot component for the sun position at the given hour
 FQuat FTODSystem::CalculatePivotRotation(
 	const ATODManager* Owner,
 	float InTime) const
@@ -327,11 +350,11 @@ FQuat FTODSystem::CalculatePivotRotation(
 	const float CosHA = FMath::Cos(HourAngleRad);
 
 	FVector SunDir;
-	SunDir.X = (CosLat * SinDec) - (SinLat * CosDec * CosHA); // North/South 방위
-	SunDir.Y = -(CosDec * SinHA);                             // East/West 방위
-	SunDir.Z = (SinLat * SinDec) + (CosLat * CosDec * CosHA); // 천정(Zenith) 고도
+	SunDir.X = (CosLat * SinDec) - (SinLat * CosDec * CosHA); // North/South
+	SunDir.Y = -(CosDec * SinHA);                             // East/West
+	SunDir.Z = (SinLat * SinDec) + (CosLat * CosDec * CosHA); // Zenith (altitude)
 
-	// 시간각(Latitude+Longitude+Time) 방향 회전
+	// Rotation from the hour angle (Latitude + Longitude + Time)
 	const FQuat TimeBasedRotation = FRotationMatrix::MakeFromX(-SunDir).ToQuat();
 
 	if (IsValid(Owner->PivotOrbitTiltComponent))
@@ -339,7 +362,7 @@ FQuat FTODSystem::CalculatePivotRotation(
 		return TimeBasedRotation;
 	}
 
-	// 부모 Pivot이 없는 경우
+	// No parent tilt pivot: apply the azimuth offset here
 	const FQuat AzimuthOffsetRotation(FVector::UpVector, FMath::DegreesToRadians(Owner->SunAzimuthOffset));
 	return AzimuthOffsetRotation * TimeBasedRotation;
 }
@@ -350,8 +373,8 @@ void FTODSystem::UpdateTOD(ATODManager* Owner, float CurrentTime)
 
 	Owner->CurrentSystemTime = CurrentTime;
 
-	// 데디케이티드 서버는 렌더링하지 않으므로 커브 평가/PPV 블렌딩/라이트 Set 등
-	// 시각 갱신은 건너뛴다. CurrentSystemTime은 위에서 이미 갱신됨.
+	// A dedicated server renders nothing, so curve evaluation, PPV blending and light setters
+	// are skipped. CurrentSystemTime has already been updated above.
 	if (Owner->GetNetMode() == NM_DedicatedServer)
 	{
 		return;
@@ -363,8 +386,8 @@ void FTODSystem::UpdateTOD(ATODManager* Owner, float CurrentTime)
 		return;
 	}
 
-	// 컷신 오버라이드가 방금 끝났다면 그동안 외부(시퀀서 등)가 컴포넌트 값을 바꿔놨을 수 있으므로
-	// 캐시를 무시하고 이번 틱에는 전체를 강제로 재적용한다.
+	// A cinematic override just ended: Sequencer (or something else) may have changed the components,
+	// so ignore the cache and force a full re-apply this tick.
 	if (bWasVisuallyOverridden)
 	{
 		AppliedState.ResetAll();
