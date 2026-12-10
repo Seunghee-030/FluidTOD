@@ -1,3 +1,5 @@
+// Copyright 2026 Seunghee Lee. All Rights Reserved.
+
 #include "TODSystem.h"
 #include "TODManager.h"
 #include "Engine/StaticMesh.h"

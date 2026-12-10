@@ -1,3 +1,5 @@
+// Copyright 2026 Seunghee Lee. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"

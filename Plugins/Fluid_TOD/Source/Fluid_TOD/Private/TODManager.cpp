@@ -1,3 +1,5 @@
+// Copyright 2026 Seunghee Lee. All Rights Reserved.
+
 #include "TODManager.h"
 
 #include "Components/DirectionalLightComponent.h"

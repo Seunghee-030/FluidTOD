@@ -1,3 +1,5 @@
+// Copyright 2026 Seunghee Lee. All Rights Reserved.
+
 #include "TODCurveEvaluator.h"
 #include "TODManager.h"
 #include "TODCurveFunctionLibrary.h"
