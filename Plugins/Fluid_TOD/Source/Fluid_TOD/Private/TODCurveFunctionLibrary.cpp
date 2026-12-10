@@ -1,3 +1,5 @@
+// Copyright 2026 Seunghee Lee. All Rights Reserved.
+
 #include "TODCurveFunctionLibrary.h"
 #include "TOD_Types.h"
 #include "Curves/RichCurve.h"

@@ -1,3 +1,5 @@
+// Copyright 2026 Seunghee Lee. All Rights Reserved.
+
 #include "TODCurveContainer.h"
 
 #if WITH_EDITOR
