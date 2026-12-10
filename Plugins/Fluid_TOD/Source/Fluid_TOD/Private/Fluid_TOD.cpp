@@ -7,6 +7,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/CoreDelegates.h"
 #include "TODManager.h"
+#include "TODRuntimeHUDSubsystem.h"
 
 #if WITH_EDITOR
 #include "Editor.h"
@@ -195,7 +196,7 @@ void FFluid_TODModule::OnLevelActorDeleted(AActor* Actor)
 // =========================================================================
 // Console commands (development builds only)
 //   FluidTOD.SetTime <0-24>, FluidTOD.Jump <hours>, FluidTOD.Reverse,
-//   FluidTOD.Pause [0|1], FluidTOD.Bake
+//   FluidTOD.Pause [0|1], FluidTOD.Bake, FluidTOD.HUD [0|1]
 // The short Tod.* aliases are kept for the whole 1.x series (art team request).
 // =========================================================================
 #if !UE_BUILD_SHIPPING
@@ -308,7 +309,38 @@ namespace FluidTODConsole
 			UE_LOG(LogFluidTOD, Display, TEXT("Curves rebaked."));
 		}
 	}
+
+	static void ToggleHUD(const TArray<FString>& Args, UWorld* World)
+	{
+		UTODRuntimeHUDSubsystem* HUD = World ? World->GetSubsystem<UTODRuntimeHUDSubsystem>() : nullptr;
+		if (!HUD)
+		{
+			UE_LOG(LogFluidTOD, Warning, TEXT("FluidTOD.HUD only works in a running game (PIE or a game build)."));
+			return;
+		}
+
+		if (Args.Num() > 0 && Args[0].IsNumeric())
+		{
+			if (FCString::Atoi(*Args[0]) != 0)
+			{
+				HUD->ShowHUD();
+			}
+			else
+			{
+				HUD->HideHUD();
+			}
+		}
+		else
+		{
+			HUD->ToggleHUD();
+		}
+	}
 }
+
+static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_HUD(
+	TEXT("FluidTOD.HUD"),
+	TEXT("Shows or hides the in-game Fluid TOD HUD. No argument = toggle, 1 = show, 0 = hide."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::ToggleHUD));
 
 static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_SetTime(
 	TEXT("FluidTOD.SetTime"),

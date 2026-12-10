@@ -12,6 +12,9 @@ First public release on Fab (Unreal Engine 5.8, Win64).
 - Presets (`TODPresetData`): apply, save as new, save to linked preset.
 - Fluid TOD Control Panel (Window > Fluid TOD).
 - `FluidTOD.*` console commands (non-Shipping builds).
+- In-game HUD (F7 or `FluidTOD.HUD`): scrub and play the time, jump to sunrise/sunset or any Time Slot,
+  tune Time Slot values, sun path, speed and presets while the game runs, then keep the changes in the level
+  (editor). Plain Slate, so it also works in packaged Development builds. Options in Project Settings > Plugins > Fluid TOD.
 - Blueprint API, gameplay states and Sequencer pause/override options.
 - Demo map `L_FluidTOD` and Quick Start guide (`Docs/QuickStart.md`).
 - **Smooth Post Process Blend** (`bSmoothPostProcessBlend`, Fluid TOD|Post Process, advanced, on by default):

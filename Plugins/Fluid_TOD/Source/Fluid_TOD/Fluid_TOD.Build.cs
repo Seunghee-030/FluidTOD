@@ -9,21 +9,29 @@ public class Fluid_TOD : ModuleRules
 		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
 
 		// Public headers only include Core/CoreUObject/Engine types
-		// (level sequence types are forward-declared).
+		// (level sequence types are forward-declared), plus the HUD settings
+		// (UDeveloperSettings with an FKey).
 		PublicDependencyModuleNames.AddRange(
 			new string[]
 			{
 				"Core",
 				"CoreUObject",
-				"Engine"
+				"Engine",
+				"DeveloperSettings",
+				"InputCore"
 			}
 		);
 
+		// All runtime modules: the in-game HUD is plain Slate and lists presets
+		// through the Asset Registry, so it works in packaged games too.
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
 			{
 				"LevelSequence",
-				"MovieScene"
+				"MovieScene",
+				"Slate",
+				"SlateCore",
+				"AssetRegistry"
 			}
 		);
 
@@ -33,10 +41,7 @@ public class Fluid_TOD : ModuleRules
 				new string[]
 				{
 					"UnrealEd",
-					"Slate",
-					"SlateCore",
 					"AssetTools",
-					"AssetRegistry",
 					"ContentBrowser",
 					"ToolMenus",
 					"UMG",
