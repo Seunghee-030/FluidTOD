@@ -482,7 +482,7 @@ FString ATODManager::GetFormattedTimeAsString(float InTime) const
 	int32 Hours = FMath::FloorToInt(SafeTime);
 	int32 Minutes = FMath::FloorToInt((SafeTime - Hours) * 60.0f);
 
-	return FString::Printf(TEXT("%02d : %02d"), Hours, Minutes);
+	return FString::Printf(TEXT("%02d:%02d"), Hours, Minutes);
 }
 
 // Sort Time Slots by time.
@@ -557,6 +557,9 @@ void ATODManager::BakeTODCurves()
 
 	// Curves changed: make sure the next UpdateTOD re-applies everything even at the same time.
 	InvalidateEvaluationCache();
+
+	// The user-edit notification request is consumed by exactly one bake.
+	bNotifyOnNextBake = false;
 }
 
 void ATODManager::InvalidateEvaluationCache()
@@ -606,7 +609,7 @@ void ATODManager::ReportMissingComponents()
 	if (World->WorldType == EWorldType::Editor)
 	{
 		FNotificationInfo Info(FText::Format(
-			NSLOCTEXT("FluidTOD", "MissingComponentTags", "Fluid TOD: no component tagged {0} on {1}. Those parts of the sky will not update."),
+			NSLOCTEXT("FluidTOD", "MissingComponentTags", "Fluid TOD: no component tagged {0} on {1}. Those parts of the sky will not update. See Quick Start, section 10 (component tags)."),
 			FText::FromString(MissingList),
 			FText::FromString(GetActorNameOrLabel())));
 		Info.ExpireDuration = 8.0f;
@@ -930,10 +933,29 @@ void ATODManager::OnConstruction(const FTransform& Transform)
 	if (GetWorld() &&
 		GetWorld()->WorldType == EWorldType::Editor)
 	{
+		const bool bWasMoved =
+			!GetActorLocation().IsNearlyZero() ||
+			!GetActorRotation().IsNearlyZero() ||
+			!GetActorScale3D().Equals(FVector::OneVector);
+
+		if (bWasMoved && !bOriginSnapNotified)
+		{
+			// Tell the user once per actor why the actor jumped back, instead of snapping silently.
+			bOriginSnapNotified = true;
+			const FText Message = FText::FromString(TEXT(
+				"Fluid TOD always sits at the world origin, so it was moved there. "
+				"The sky follows the camera automatically; you don't need to move it."));
+			UE_LOG(LogFluidTOD, Log, TEXT("%s (%s)"), *Message.ToString(), *GetActorNameOrLabel());
+			FluidTOD::ShowThrottledNotification(Message, TEXT("FluidTOD.OriginSnap"), 2.0f, 5.0f);
+		}
+
 		SetActorLocation(FVector::ZeroVector);
 		SetActorRotation(FRotator::ZeroRotator);
 		SetActorScale3D(FVector::OneVector);
 	}
+
+	// Keep the read-only HH:MM display in step with Start Time (older levels may hold another format).
+	StartTimeDisplay = GetFormattedTimeAsString(StartTime);
 
 	RequestDeferredRebake();
 
@@ -1133,6 +1155,8 @@ void ATODManager::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedE
 		return;
 	}
 
+	// A committed Details edit: the resulting bake may show notifications about the data.
+	bNotifyOnNextBake = true;
 	RequestDeferredRebake();
 }
 
@@ -1268,12 +1292,11 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 								TOD_DataArray[ChangedIndex].Time = bIsZero ? 0.01f : 23.99f;
 							}
 
-							FNotificationInfo Info(FText::FromString(TEXT(
-								"0 and 24 represent the same time and cannot coexist. "
-								"Input reverted because the opposite boundary already exists.")));
-							UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Info.Text.Get().ToString());
-							Info.ExpireDuration = 4.0f;
-							FSlateNotificationManager::Get().AddNotification(Info);
+							const FText Message = FText::FromString(TEXT(
+								"0:00 and 24:00 are the same time, and another slot already uses it. "
+								"Time was reverted; choose a different hour."));
+							UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Message.ToString());
+							FluidTOD::ShowThrottledNotification(Message, TEXT("FluidTOD.SlotTimeReverted"), 2.0f, 4.0f);
 						}
 					}
 					else
@@ -1302,18 +1325,21 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 								TOD_DataArray[ChangedIndex].Time = FMath::Clamp(NewTime + 0.1f, 0.0f, 24.0f);
 							}
 
-							FNotificationInfo Info(FText::FromString(TEXT(
-								"Another slot already uses this time. "
-								"Input reverted to avoid overwriting its data.")));
-							UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Info.Text.Get().ToString());
-							Info.ExpireDuration = 4.0f;
-							FSlateNotificationManager::Get().AddNotification(Info);
+							const FText Message = FText::FromString(TEXT(
+								"Another Time Slot already uses this time. "
+								"Time was reverted; choose a different hour."));
+							UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Message.ToString());
+							FluidTOD::ShowThrottledNotification(Message, TEXT("FluidTOD.SlotTimeReverted"), 2.0f, 4.0f);
 						}
 					}
 				}
 
 			}
 
+			if (!bIsInteractive)
+			{
+				bNotifyOnNextBake = true;
+			}
 			RequestDeferredRebake();
 		}
 		else if (ActiveMemberName == GET_MEMBER_NAME_CHECKED(ATODManager, TOD_State))
@@ -1437,7 +1463,11 @@ void ATODManager::PostEditMove(bool bFinished)
 {
 	Super::PostEditMove(bFinished);
 
-	RequestDeferredRebake();
+	// Only rebake once the drag is finished; intermediate move events would rebake every frame.
+	if (bFinished)
+	{
+		RequestDeferredRebake();
+	}
 }
 
 void ATODManager::PostEditUndo()

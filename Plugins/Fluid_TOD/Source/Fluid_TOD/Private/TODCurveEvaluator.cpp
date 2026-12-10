@@ -3,6 +3,7 @@
 #include "TODCurveEvaluator.h"
 #include "TODManager.h"
 #include "TODCurveFunctionLibrary.h"
+#include "Fluid_TOD.h"
 #include "Curves/RichCurve.h"
 #include "Engine/PostProcessVolume.h"
 #include "Engine/World.h"
@@ -550,6 +551,10 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 
 	const float Alpha = FMath::Clamp(Elapsed / Range, 0.0f, 1.0f);
 
+	// Optional ease-in/ease-out of the blend. SmoothStep keeps 0 -> 0, 0.5 -> 0.5 and 1 -> 1, so the
+	// slot values and the midpoint switch of non-interpolated settings are unchanged.
+	const float BlendAlpha = Owner->bSmoothPostProcessBlend ? FMath::SmoothStep(0.0f, 1.0f, Alpha) : Alpha;
+
 	const APostProcessVolume* PrevPPV = ValidPPVs[PrevIndex].PPV.Get();
 	const APostProcessVolume* NextPPV = ValidPPVs[NextIndex].PPV.Get();
 
@@ -564,7 +569,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	// (exposure method, LUT, GI/reflection method, bloom method, ...) is kept instead of being reset
 	// to engine defaults. Non-interpolated values switch at Alpha = 0.5.
 	Owner->RuntimePPVComponent->Settings = (Alpha < 0.5f) ? PrevPPV->Settings : NextPPV->Settings;
-	BlendWeightedBlendables(Owner->RuntimePPVComponent->Settings, PrevPPV->Settings, NextPPV->Settings, Alpha);
+	BlendWeightedBlendables(Owner->RuntimePPVComponent->Settings, PrevPPV->Settings, NextPPV->Settings, BlendAlpha);
 
 #define LERP_PPV(Prop) \
 	{ \
@@ -575,7 +580,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 		{ \
 			const auto PrevVal = bPrevOverride ? PrevPPV->Settings.Prop : NextPPV->Settings.Prop; \
 			const auto NextVal = bNextOverride ? NextPPV->Settings.Prop : PrevPPV->Settings.Prop; \
-			Owner->RuntimePPVComponent->Settings.Prop = FMath::Lerp(PrevVal, NextVal, Alpha); \
+			Owner->RuntimePPVComponent->Settings.Prop = FMath::Lerp(PrevVal, NextVal, BlendAlpha); \
 		} \
 	}
 
@@ -590,7 +595,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 		{ \
 			const auto PrevVal = bPrevOverride ? PrevPPV->Settings.Prop : NextPPV->Settings.Prop; \
 			const auto NextVal = bNextOverride ? NextPPV->Settings.Prop : PrevPPV->Settings.Prop; \
-			Owner->RuntimePPVComponent->Settings.Prop = FMath::Lerp(PrevVal, NextVal, Alpha); \
+			Owner->RuntimePPVComponent->Settings.Prop = FMath::Lerp(PrevVal, NextVal, BlendAlpha); \
 		} \
 	}
 
@@ -830,16 +835,22 @@ void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 		AddTwentyFourBoundaryFromEarliest(SortedCopy);
 	}
 
-#if WITH_EDITOR
 	if (DroppedNames.Num() > 0)
 	{
-		FNotificationInfo Info(FText::Format(
-			FText::FromString(TEXT("The following items were ignored due to duplicate times: {0}")),
-			FText::FromString(FString::Join(DroppedNames, TEXT(", ")))));
-		Info.ExpireDuration = 5.0f;
-		FSlateNotificationManager::Get().AddNotification(Info);
-	}
+		const FText DuplicateMessage = FText::Format(
+			FText::FromString(TEXT("Time Slots with a duplicate time were skipped: {0}. Give each slot a different Time.")),
+			FText::FromString(FString::Join(DroppedNames, TEXT(", "))));
+		UE_LOG(LogFluidTOD, Warning, TEXT("%s (%s)"), *DuplicateMessage.ToString(), *Owner->GetActorNameOrLabel());
+
+#if WITH_EDITOR
+		// Only a bake caused by the user's own edit shows a toast; construction, undo, preset load
+		// and console bakes only log.
+		if (Owner->bNotifyOnNextBake)
+		{
+			FluidTOD::ShowThrottledNotification(DuplicateMessage, TEXT("FluidTOD.DuplicateSlotTime"), 2.0f, 5.0f);
+		}
 #endif
+	}
 
 	for (const FTODMasterData& Data : SortedCopy)
 	{
@@ -1234,6 +1245,25 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 			return bChanged;
 		};
 
+	// True when a virtual 0h/24h key no longer holds the value Bake gave it, i.e. the user dragged it.
+	// OldFirstValue/OldLastValue are the baked values of the first/last slot keys before this edit.
+	auto WasVirtualKeyEdited = [&](const TArray<TPair<float, float>>& Keys, float OldFirstValue, float OldLastValue) -> bool
+		{
+			if (bHasZeroHour || Keys.Num() < 3) return false;
+
+			const float Expected = ComputeMidnightWrapValue(OldFirstValue, OldLastValue, FirstSlotTime, LastSlotTime);
+			const float Tolerance = FMath::Max(1.0e-3f, FMath::Abs(Expected) * 1.0e-3f);
+			return FMath::Abs(Keys[0].Value - Expected) > Tolerance
+				|| FMath::Abs(Keys[Keys.Num() - 1].Value - Expected) > Tolerance;
+		};
+
+	// Slots behind the first and last real keys (only needed without a 0h slot).
+	int32 FirstSlotDataIndex = INDEX_NONE;
+	int32 LastSlotDataIndex = INDEX_NONE;
+	const bool bHasEdgeSlots = !bHasZeroHour && NumKeys >= 3
+		&& FindMatchingDataIndex(Owner->TOD_DataArray, KeyTimes[1], FirstSlotDataIndex)
+		&& FindMatchingDataIndex(Owner->TOD_DataArray, KeyTimes[NumKeys - 2], LastSlotDataIndex);
+
 	TArray<FRuntimeFloatCurve*> FloatCurves = GetAllFloatCurves(CurveData);
 	TArray<FRuntimeCurveLinearColor*> ColorCurves = GetAllColorCurves(CurveData);
 
@@ -1245,6 +1275,11 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 	bool bDataChanged = false;
 	bool bCurveAdjusted = false;
 	bool bStructureBroken = false;
+
+	// Why keys were put back (used for one explanatory notification at the end).
+	bool bVirtualKeyReverted = false;
+	bool bMaskedKeyReverted = false;
+	bool bKeyTimeReverted = false;
 
 	// The container was just edited by the user; make sure the key fix-ups below (time snapping,
 	// masked keys, virtual boundary keys) are part of the same undo record.
@@ -1287,6 +1322,16 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 			}
 		}
 
+		// Must run before the write-back loop below changes the slot data.
+		if (bHasEdgeSlots)
+		{
+			const FTODMasterData& FirstData = Owner->TOD_DataArray[FirstSlotDataIndex];
+			const FTODMasterData& LastData = Owner->TOD_DataArray[LastSlotDataIndex];
+			const float OldFirst = Binding.IsMasked(FirstData) ? 0.0f : Binding.Getter(FirstData);
+			const float OldLast = Binding.IsMasked(LastData) ? 0.0f : Binding.Getter(LastData);
+			bVirtualKeyReverted |= WasVirtualKeyEdited(CurrentKeys, OldFirst, OldLast);
+		}
+
 		for (int32 KeyIdx = 0; KeyIdx < NumKeys; ++KeyIdx)
 		{
 			const float CanonicalTime = KeyTimes[KeyIdx];
@@ -1300,6 +1345,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 				{
 					Rich->SetKeyTime(Handle, CanonicalTime);
 					bCurveAdjusted = true;
+					bKeyTimeReverted = true;
 				}
 			}
 
@@ -1321,6 +1367,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 					{
 						Rich->SetKeyValue(Handle, 0.0f);
 						bCurveAdjusted = true;
+						bMaskedKeyReverted = true;
 					}
 					CurrentKeys[KeyIdx].Value = 0.0f;
 				}
@@ -1376,6 +1423,20 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 			}
 		}
 
+		// Must run before the write-back loop below changes the slot data.
+		if (bHasEdgeSlots)
+		{
+			const FLinearColor OldFirst = Binding.Getter(Owner->TOD_DataArray[FirstSlotDataIndex]);
+			const FLinearColor OldLast = Binding.Getter(Owner->TOD_DataArray[LastSlotDataIndex]);
+			const float OldFirstVals[4] = { OldFirst.R, OldFirst.G, OldFirst.B, OldFirst.A };
+			const float OldLastVals[4] = { OldLast.R, OldLast.G, OldLast.B, OldLast.A };
+
+			for (int32 Ch = 0; Ch < 4; ++Ch)
+			{
+				bVirtualKeyReverted |= WasVirtualKeyEdited(CurrentChannels[Ch], OldFirstVals[Ch], OldLastVals[Ch]);
+			}
+		}
+
 		for (int32 KeyIdx = 0; KeyIdx < NumKeys; ++KeyIdx)
 		{
 			const float CanonicalTime = KeyTimes[KeyIdx];
@@ -1392,6 +1453,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 					{
 						Rich.SetKeyTime(Handle, CanonicalTime);
 						bCurveAdjusted = true;
+						bKeyTimeReverted = true;
 					}
 				}
 			}
@@ -1425,10 +1487,9 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 
 	if (bStructureBroken)
 	{
-		FNotificationInfo Info(FText::FromString(TEXT(
-			"Cannot add or remove keys in the graph. Re-creating curves based on TOD_DataArray.")));
-		Info.ExpireDuration = 4.0f;
-		FSlateNotificationManager::Get().AddNotification(Info);
+		FluidTOD::ShowThrottledNotification(FText::FromString(TEXT(
+			"Keys can't be added or removed in this graph. Add or remove a Time Slot instead (curves were rebuilt from the Time Slots).")),
+			TEXT("FluidTOD.GraphStructure"), 2.0f, 4.0f);
 
 		// BakeTODCurves invalidates the evaluation cache itself.
 		Owner->BakeTODCurves();
@@ -1436,6 +1497,31 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 		Owner->UpdateMoonMeshTransform();
 		Owner->ForceViewportRedraw();
 		return;
+	}
+
+	// Explain why a dragged key snapped back (one throttled notification, most specific reason first).
+	// The container ignores interactive (mid-drag) events, so this only runs when a drag is committed.
+	if (bVirtualKeyReverted || bMaskedKeyReverted || bKeyTimeReverted)
+	{
+		const TCHAR* Reason = nullptr;
+		if (bVirtualKeyReverted)
+		{
+			Reason = TEXT("Keys at 0:00 and 24:00 are computed from your first and last Time Slots, so they snapped back. "
+				"Add a 0:00 Time Slot to edit midnight directly.");
+		}
+		else if (bMaskedKeyReverted)
+		{
+			Reason = TEXT("This key is 0 because its Time Slot uses Directional Light Mode 'Sun Only' or 'Moon Only', so it snapped back. "
+				"Change the slot's Directional Light Mode to edit it.");
+		}
+		else
+		{
+			Reason = TEXT("Keys can only be dragged up or down: each key's time comes from its Time Slot, so it snapped back. "
+				"Change the slot's Time instead.");
+		}
+
+		UE_LOG(LogFluidTOD, Log, TEXT("%s"), Reason);
+		FluidTOD::ShowThrottledNotification(FText::FromString(Reason), TEXT("FluidTOD.GraphKeyReverted"), 2.0f, 5.0f);
 	}
 
 	if (bDataChanged || bCurveAdjusted)

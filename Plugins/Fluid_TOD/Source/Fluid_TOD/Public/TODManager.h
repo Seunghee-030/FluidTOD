@@ -47,6 +47,7 @@ struct FTODCinematicSetting
  * Base class of the Fluid TOD actor. It does nothing on its own:
  * place BP_Fluid_TOD_System, or a Blueprint child whose components carry the
  * Sun, Moon, SkyDome, MoonMesh, MoonGlow, PivotOrbitTilt, PivotSunMoon and MeshPivot tags.
+ * The actor always sits at the world origin; the sky follows the camera automatically, so you don't need to move it.
  */
 UCLASS(Abstract, BlueprintType, Blueprintable,
     meta = (DisplayName = "Fluid TOD Manager (Base)",
@@ -78,7 +79,7 @@ public:
     /** Start Time shown as HH:MM. */
     UPROPERTY(VisibleAnywhere, Category = "Fluid TOD|Time",
         meta = (DisplayName = "Start Time (HH:MM)", DisplayPriority = "1"))
-    FString StartTimeDisplay = TEXT("12 : 00");
+    FString StartTimeDisplay = TEXT("12:00");
 
     /** Time of day (hours, 0-24) when the game starts. Also the time previewed in the editor viewport. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Time",
@@ -129,7 +130,7 @@ public:
         meta = (DisplayName = "Time Slots", DisplayPriority = "3", TitleProperty = "{Name} ({Time}h)"))
     TArray<FTODMasterData> TOD_DataArray;
 
-    /** Generated from Time Slots. You can drag existing keys; to add a key, add a Time Slot. */
+    /** Generated from Time Slots. You can drag existing keys up/down; to add a key, add a Time Slot. Keys at 0:00/24:00 without a 0:00 slot, and keys forced to 0 by Directional Light Mode, snap back. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Instanced, Category = "Fluid TOD|Time Slots",
         meta = (DisplayName = "Baked Curves (auto-generated)"))
     TObjectPtr<UTODCurveContainer> CurveData;
@@ -186,12 +187,12 @@ public:
     /** Sunrise time calculated from Latitude, Longitude and Season. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fluid TOD|Sun & Moon Path",
         meta = (DisplayName = "Sunrise (HH:MM)"))
-    FString SunriseTime = TEXT("05 : 00");
+    FString SunriseTime = TEXT("05:00");
 
     /** Sunset time calculated from Latitude, Longitude and Season. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fluid TOD|Sun & Moon Path",
         meta = (DisplayName = "Sunset (HH:MM)"))
-    FString SunsetTime = TEXT("17 : 00");
+    FString SunsetTime = TEXT("17:00");
 
     FRotator MoonLocalRotationOffset = FRotator(0.0f, 180.0f, 0.0f);
 
@@ -237,6 +238,15 @@ private:
     // Properties: Post Process
     // =========================================================================
 public:
+    /**
+     * Eases the cross-fade between two Time Slot Post Process Volumes (slow at both ends, faster in
+     * the middle) so grading follows the lighting curves more naturally. The start and end values are
+     * unchanged; off = linear blend.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Fluid TOD|Post Process",
+        meta = (DisplayName = "Smooth Post Process Blend"))
+    bool bSmoothPostProcessBlend = true;
+
     /** Exposure offset (EV) over the day, added to the blended Post Process Exposure Compensation. X: hour (0-24). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Post Process",
         meta = (DisplayName = "Exposure Offset (EV)"))
@@ -422,11 +432,11 @@ public:
     bool IsTimeInState(float InTime, ETODState TargetState) const;
 
     /** Reverses the direction in which time flows. */
-    UFUNCTION(BlueprintCallable, Category = "Fluid TOD")
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD", meta = (Keywords = "reverse rewind backward forward direction time"))
     void ToggleTimeDirection() { TimeDirection *= -1.0f; }
 
     /** Toggles the user pause. Pauses caused by Target Cinematics are not affected. */
-    UFUNCTION(BlueprintCallable, Category = "Fluid TOD")
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD", meta = (Keywords = "pause resume stop time"))
     void ToggleTimePause() { bUserPaused = !bUserPaused; }
 
     /** Pauses or resumes time. Pauses caused by Target Cinematics are not affected. */
@@ -434,7 +444,7 @@ public:
     void SetTimePaused(bool bPaused) { bUserPaused = bPaused; }
 
     /** Formats an hour value as HH:MM. */
-    UFUNCTION(BlueprintPure, Category = "Fluid TOD", meta = (DisplayName = "Format Time (HH:MM)"))
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD", meta = (DisplayName = "Format Time (HH:MM)", Keywords = "time hour clock string text format display"))
     FString GetFormattedTimeAsString(float InTime) const;
 
 private:
@@ -449,6 +459,11 @@ private:
     // =========================================================================
 public:
     float LastEvaluatedTime = -1.0f;
+
+    // Set by a user edit in the Details panel; the next bake may then show editor notifications
+    // about the data (e.g. duplicate times). Bakes from construction, undo, preset load or the
+    // console only write to LogFluidTOD. Reset at the end of every bake. Not serialized.
+    bool bNotifyOnNextBake = false;
     float CachedMoonMeshRadius = -1.0f;
     FTODSunMoonSettings CachedSun;
     FTODMoonSettings CachedMoon;
@@ -618,5 +633,8 @@ private:
 
     // Snapshot of TOD_DataArray taken right before a Time Slot edit (used to revert invalid times).
     TArray<FTODMasterData> PreEditTOD_DataArray;
+
+    // True once the "actor is kept at the world origin" notice was shown for this actor.
+    bool bOriginSnapNotified = false;
 #endif
 };

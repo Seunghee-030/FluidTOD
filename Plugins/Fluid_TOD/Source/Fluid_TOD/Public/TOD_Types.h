@@ -75,7 +75,7 @@ struct FTODSunMoonSettings
 {
 	GENERATED_BODY()
 
-	/** Directional light intensity in lux. Typical sun: 10000-120000. Typical moon: 0.1-10. */
+	/** Directional light intensity in lux. Typical sun: 10000-120000. Typical moon: 0.1-10 (type moon values directly; the slider range is sized for the sun). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD",
 		meta = (DisplayPriority = "1", ClampMin = "0.0", UIMin = "0.0", UIMax = "150000.0", SliderExponent = "4.0", ForceUnits = "Lux"))
 	float Intensity = 8000.0f;
@@ -247,20 +247,20 @@ struct FTODMasterData
 			UIMin = "0.0", UIMax = "24.0", ForceUnits = "Hours"))
 	float Time = 0.0f;
 
-	/** Optional. Blended in by time; leave empty to skip post process blending for this slot. */
+	/** Optional. Post Process Volume whose settings are used at this hour (Fluid TOD sets its Blend Weight to 0). Numeric settings blend over time; LUTs, textures and method settings switch at the midpoint between slots. Leave empty to skip post process for this slot. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD", meta = (DisplayName = "Post Process Volume"))
 	TObjectPtr<APostProcessVolume> PPV = nullptr;
 
-	/** Which directional lights are active in this time slot. */
+	/** Sun Only: moon intensity is 0 for this slot. Moon Only: sun intensity is 0. Colors and angles of the inactive light still blend toward neighbouring slots. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD", meta = (DisplayName = "Directional Light Mode"))
 	ETODDirectionalLightType ActiveLightMode = ETODDirectionalLightType::Transition;
 
-	/** Sun light settings (used when Directional Light Mode is Sun Only or Sun + Moon). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD", meta = (DisplayName = "Sun", EditCondition = "ActiveLightMode == ETODDirectionalLightType::SunOnly || ActiveLightMode == ETODDirectionalLightType::Transition", EditConditionHides))
+	/** Sun light settings. Greyed out in Moon Only slots (sun intensity is 0 there); the other values still blend toward neighbouring slots. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD", meta = (DisplayName = "Sun", EditCondition = "ActiveLightMode == ETODDirectionalLightType::SunOnly || ActiveLightMode == ETODDirectionalLightType::Transition"))
 	FTODSunMoonSettings Sun_Settings;
 
-	/** Moon light and mesh settings (used when Directional Light Mode is Moon Only or Sun + Moon). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD", meta = (DisplayName = "Moon", EditCondition = "ActiveLightMode == ETODDirectionalLightType::MoonOnly || ActiveLightMode == ETODDirectionalLightType::Transition", EditConditionHides))
+	/** Moon light and mesh settings. Greyed out in Sun Only slots (moon intensity, disc and glow are 0 there); the other values still blend toward neighbouring slots. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD", meta = (DisplayName = "Moon", EditCondition = "ActiveLightMode == ETODDirectionalLightType::MoonOnly || ActiveLightMode == ETODDirectionalLightType::Transition"))
 	FTODMoonSettings Moon_Settings;
 
 	/** Sky light and sky dome settings. */

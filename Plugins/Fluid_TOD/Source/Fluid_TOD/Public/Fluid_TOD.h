@@ -8,6 +8,19 @@
 /** Log category for every Fluid TOD message. Filter the Output Log with "LogFluidTOD". */
 FLUID_TOD_API DECLARE_LOG_CATEGORY_EXTERN(LogFluidTOD, Log, All);
 
+#if WITH_EDITOR
+namespace FluidTOD
+{
+	/**
+	 * Shows an editor notification (toast), unless a notification with the same ThrottleKey was
+	 * shown less than ThrottleSeconds ago. Does nothing outside the interactive editor (commandlets,
+	 * -game). Pass NAME_None as the key to never throttle. Game thread only.
+	 * Returns true if the notification was shown.
+	 */
+	FLUID_TOD_API bool ShowThrottledNotification(const FText& Message, FName ThrottleKey, float ThrottleSeconds = 2.0f, float ExpireDuration = 4.0f);
+}
+#endif
+
 class UToolMenu;
 class AActor;
 
