@@ -2,6 +2,8 @@
 
 #include "TODEditor.h"
 #include "TODManager.h"
+#include "Fluid_TOD.h"
+#include "Engine/World.h"
 
 #if WITH_EDITOR
 #include "AssetToolsModule.h"
@@ -10,8 +12,51 @@
 #include "Widgets/Notifications/SNotificationList.h"
 #include "ContentBrowserModule.h"
 #include "IContentBrowserSingleton.h"
+#include "Editor.h"
 #include "Editor/EditorEngine.h"
+#include "ScopedTransaction.h"
 #include "TODCurveEvaluator.h"
+#endif
+
+#define LOCTEXT_NAMESPACE "FluidTOD"
+
+#if WITH_EDITOR
+namespace FluidTODEditorPrivate
+{
+	// Undo is only recorded for edits made in the editor world (never in PIE or packaged games).
+	static bool ShouldTransact(const ATODManager* Owner)
+	{
+		const UWorld* World = Owner ? Owner->GetWorld() : nullptr;
+		return GIsEditor && GEditor && World && !World->IsGameWorld();
+	}
+
+	static void Notify(const FText& Message, SNotificationItem::ECompletionState State, float Duration = 4.0f, UObject* AssetToShow = nullptr)
+	{
+		FNotificationInfo Info(Message);
+		Info.ExpireDuration = Duration;
+
+		if (AssetToShow)
+		{
+			TWeakObjectPtr<UObject> WeakAsset(AssetToShow);
+			Info.HyperlinkText = LOCTEXT("ShowInContentBrowser", "Show in Content Browser");
+			Info.Hyperlink = FSimpleDelegate::CreateLambda([WeakAsset]()
+				{
+					if (GEditor && WeakAsset.IsValid())
+					{
+						TArray<UObject*> Objects;
+						Objects.Add(WeakAsset.Get());
+						GEditor->SyncBrowserToObjects(Objects);
+					}
+				});
+		}
+
+		TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info);
+		if (Item.IsValid())
+		{
+			Item->SetCompletionState(State);
+		}
+	}
+}
 #endif
 
 void FTODEditor::SaveNewPreset(ATODManager* Owner)
@@ -24,7 +69,7 @@ void FTODEditor::SaveNewPreset(ATODManager* Owner)
 	FString DefaultPath = TEXT("/Game/TOD_Presets");
 
 	FSaveAssetDialogConfig SaveAssetDialogConfig;
-	SaveAssetDialogConfig.DialogTitleOverride = FText::FromString(TEXT("Save TOD Preset"));
+	SaveAssetDialogConfig.DialogTitleOverride = LOCTEXT("SavePresetDialogTitle", "Save TOD Preset");
 	SaveAssetDialogConfig.DefaultPath = DefaultPath;
 	SaveAssetDialogConfig.DefaultAssetName = DefaultAssetName;
 	SaveAssetDialogConfig.ExistingAssetPolicy = ESaveAssetDialogExistingAssetPolicy::AllowButWarn;
@@ -65,15 +110,25 @@ void FTODEditor::SaveNewPreset(ATODManager* Owner)
 			NewAsset->MarkPackageDirty();
 			FAssetRegistryModule::AssetCreated(NewAsset);
 
-			Owner->LoadPreset = NewAsset;
+			{
+				FScopedTransaction Transaction(LOCTEXT("LinkNewPresetTransaction", "Link New TOD Preset"),
+					FluidTODEditorPrivate::ShouldTransact(Owner));
+				Owner->Modify();
+				Owner->LoadPreset = NewAsset;
+			}
 
-			FNotificationInfo Info(
-				FText::Format(
-					FText::FromString(TEXT("Saved: {0}")),
-					FText::FromString(AssetName)));
+			UE_LOG(LogFluidTOD, Log, TEXT("Created preset '%s' in %s."), *AssetName, *PackagePath);
 
-			Info.ExpireDuration = 3.0f;
-			FSlateNotificationManager::Get().AddNotification(Info);
+			FluidTODEditorPrivate::Notify(
+				FText::Format(LOCTEXT("PresetCreated", "Created preset '{0}'. Press Ctrl+S to save it to disk."), FText::FromString(AssetName)),
+				SNotificationItem::CS_Success, 4.0f, NewAsset);
+		}
+		else
+		{
+			UE_LOG(LogFluidTOD, Warning, TEXT("Could not create preset '%s' in %s."), *AssetName, *PackagePath);
+			FluidTODEditorPrivate::Notify(
+				FText::Format(LOCTEXT("PresetCreateFailed", "Could not create preset '{0}'."), FText::FromString(AssetName)),
+				SNotificationItem::CS_Fail);
 		}
 	}
 #endif
@@ -82,26 +137,40 @@ void FTODEditor::SaveNewPreset(ATODManager* Owner)
 void FTODEditor::SaveCurrentPreset(ATODManager* Owner)
 {
 #if WITH_EDITOR
-	if (!Owner || !Owner->LoadPreset) return;
+	if (!Owner) return;
 
-	Owner->LoadPreset->TOD_DataArray = Owner->TOD_DataArray;
-
-	for (FTODMasterData& Data : Owner->LoadPreset->TOD_DataArray)
+	if (!Owner->LoadPreset)
 	{
-		Data.PPV = nullptr;
+		UE_LOG(LogFluidTOD, Warning, TEXT("Save to Linked Preset: no preset linked. Use 'Save As New Preset...' first."));
+		FluidTODEditorPrivate::Notify(
+			LOCTEXT("NoPresetLinked", "No preset linked. Use 'Save As New Preset...' first."),
+			SNotificationItem::CS_Fail);
+		return;
 	}
 
-	Owner->LoadPreset->CurveInterpModes = FTODCurveEvaluator::CaptureInterpModes(Owner->CurveData);
+	{
+		// Recorded so that Ctrl+Z restores the preset asset's previous contents.
+		FScopedTransaction Transaction(LOCTEXT("SavePresetTransaction", "Save to Linked TOD Preset"),
+			FluidTODEditorPrivate::ShouldTransact(Owner));
+		Owner->LoadPreset->Modify();
 
-	Owner->LoadPreset->MarkPackageDirty();
+		Owner->LoadPreset->TOD_DataArray = Owner->TOD_DataArray;
 
-	FNotificationInfo Info(
-		FText::Format(
-			FText::FromString(TEXT("Overwrote: {0}")),
-			FText::FromString(Owner->LoadPreset->GetName())));
+		for (FTODMasterData& Data : Owner->LoadPreset->TOD_DataArray)
+		{
+			Data.PPV = nullptr;
+		}
 
-	Info.ExpireDuration = 3.0f;
-	FSlateNotificationManager::Get().AddNotification(Info);
+		Owner->LoadPreset->CurveInterpModes = FTODCurveEvaluator::CaptureInterpModes(Owner->CurveData);
+
+		Owner->LoadPreset->MarkPackageDirty();
+	}
+
+	UE_LOG(LogFluidTOD, Log, TEXT("Updated preset '%s' (not yet saved to disk)."), *Owner->LoadPreset->GetName());
+
+	FluidTODEditorPrivate::Notify(
+		FText::Format(LOCTEXT("PresetUpdated", "Updated preset '{0}'. Press Ctrl+S to save it to disk."), FText::FromString(Owner->LoadPreset->GetName())),
+		SNotificationItem::CS_Success, 4.0f, Owner->LoadPreset);
 #endif
 }
 
@@ -111,8 +180,7 @@ void FTODEditor::OpenPresetDialog(ATODManager* Owner)
 	if (!Owner) return;
 
 	FOpenAssetDialogConfig OpenAssetDialogConfig;
-	OpenAssetDialogConfig.DialogTitleOverride =
-		FText::FromString(TEXT("Load TOD Preset"));
+	OpenAssetDialogConfig.DialogTitleOverride = LOCTEXT("LoadPresetDialogTitle", "Load TOD Preset");
 
 	OpenAssetDialogConfig.DefaultPath = TEXT("/Game/TOD_Presets");
 	OpenAssetDialogConfig.bAllowMultipleSelection = false;
@@ -133,10 +201,15 @@ void FTODEditor::OpenPresetDialog(ATODManager* Owner)
 
 		if (SelectedPreset)
 		{
+			// One undo step for "link preset + replace Time Slots + rebake".
+			FScopedTransaction Transaction(LOCTEXT("ApplyPresetTransaction", "Apply TOD Preset"),
+				FluidTODEditorPrivate::ShouldTransact(Owner));
+			Owner->Modify();
 			Owner->LoadPreset = SelectedPreset;
 
 			LoadSelectedPreset(Owner);
 
+			// BakeTODCurves also invalidates the evaluation cache, so UpdateTOD re-applies everything.
 			Owner->BakeTODCurves();
 			Owner->UpdateTOD(Owner->StartTime);
 		}
@@ -147,7 +220,23 @@ void FTODEditor::OpenPresetDialog(ATODManager* Owner)
 void FTODEditor::LoadSelectedPreset(ATODManager* Owner)
 {
 	if (!Owner || !Owner->LoadPreset) return;
-	if (Owner->LoadPreset->TOD_DataArray.Num() == 0) return;
+	if (Owner->LoadPreset->TOD_DataArray.Num() == 0)
+	{
+		UE_LOG(LogFluidTOD, Warning, TEXT("Preset '%s' has no Time Slots; nothing was applied."), *Owner->LoadPreset->GetName());
+		return;
+	}
+
+#if WITH_EDITOR
+	// Applying a preset replaces every Time Slot, so record it for Ctrl+Z. When called from the
+	// Details panel this nests into the property-edit transaction that is already open.
+	FScopedTransaction Transaction(LOCTEXT("LoadPresetTransaction", "Apply TOD Preset"),
+		FluidTODEditorPrivate::ShouldTransact(Owner));
+	Owner->Modify();
+	if (Owner->CurveData)
+	{
+		Owner->CurveData->Modify();
+	}
+#endif
 
 	struct FExistingPPVEntry
 	{
@@ -157,7 +246,7 @@ void FTODEditor::LoadSelectedPreset(ATODManager* Owner)
 
 	auto NormalizeForMatch = [](float Time)
 		{
-			return FMath::IsNearlyEqual(Time, 24.0f, KINDA_SMALL_NUMBER) ? 0.0f : Time;
+			return FMath::IsNearlyEqual(Time, 24.0f, UE_KINDA_SMALL_NUMBER) ? 0.0f : Time;
 		};
 
 	TArray<FExistingPPVEntry> ExistingPPVs;
@@ -183,7 +272,7 @@ void FTODEditor::LoadSelectedPreset(ATODManager* Owner)
 		{
 			if (bConsumed[i]) continue;
 
-			if (FMath::IsNearlyEqual(ExistingPPVs[i].Time, NewTime, KINDA_SMALL_NUMBER))
+			if (FMath::IsNearlyEqual(ExistingPPVs[i].Time, NewTime, UE_KINDA_SMALL_NUMBER))
 			{
 				NewData.PPV = ExistingPPVs[i].PPV;
 				bConsumed[i] = true;
@@ -193,6 +282,11 @@ void FTODEditor::LoadSelectedPreset(ATODManager* Owner)
 	}
 
 	Owner->MarkPackageDirty();
+
+	// The Time Slots changed: the next UpdateTOD must re-apply everything even at the same time.
+	Owner->InvalidateEvaluationCache();
+
+	UE_LOG(LogFluidTOD, Log, TEXT("Applied preset '%s' (%d Time Slots)."), *Owner->LoadPreset->GetName(), Owner->TOD_DataArray.Num());
 
 #if WITH_EDITOR
 	TArray<FString> OrphanedTimes;
@@ -206,13 +300,24 @@ void FTODEditor::LoadSelectedPreset(ATODManager* Owner)
 
 	if (OrphanedTimes.Num() > 0)
 	{
-		FNotificationInfo Info(FText::Format(
-			FText::FromString(TEXT(
-				"Preset loaded. Previously assigned PPV at time {0} could not be re-linked "
-				"(no slot with the exact same time exists in the loaded preset). Please reassign if needed.")),
-			FText::FromString(FString::Join(OrphanedTimes, TEXT(", ")))));
-		Info.ExpireDuration = 6.0f;
-		FSlateNotificationManager::Get().AddNotification(Info);
+		const FText Message = FText::Format(
+			LOCTEXT("PresetOrphanedPPV",
+				"Preset applied. The Post Process Volume previously assigned at {0}h could not be re-linked "
+				"(the preset has no slot at that exact hour). Reassign it if needed, or press Ctrl+Z to undo."),
+			FText::FromString(FString::Join(OrphanedTimes, TEXT(", "))));
+
+		UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Message.ToString());
+		FluidTODEditorPrivate::Notify(Message, SNotificationItem::CS_None, 6.0f);
+	}
+	else if (FluidTODEditorPrivate::ShouldTransact(Owner))
+	{
+		// Only in the editor world, where the transaction above makes the apply undoable.
+		// Throttled because the Control Panel may apply the same preset twice in one click
+		// (property change + explicit Load call).
+		FluidTOD::ShowThrottledNotification(
+			FText::Format(LOCTEXT("PresetApplied", "Applied preset '{0}'. Press Ctrl+Z to undo."),
+				FText::FromString(Owner->LoadPreset->GetName())),
+			TEXT("FluidTOD.PresetApplied"), 2.0f, 3.0f);
 	}
 #endif
 }
@@ -226,3 +331,5 @@ void FTODEditor::ForceViewportRedraw(ATODManager* Owner)
 	}
 #endif
 }
+
+#undef LOCTEXT_NAMESPACE

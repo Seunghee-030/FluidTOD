@@ -2,6 +2,7 @@
 
 #include "TODManager.h"
 
+#include "Fluid_TOD.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkyLightComponent.h"
@@ -9,7 +10,9 @@
 #include "Components/SkyAtmosphereComponent.h"
 #include "Components/PostProcessComponent.h"
 #include "Engine/Engine.h"
+#include "Engine/World.h"
 #include "Engine/PostProcessVolume.h"
+#include "Curves/RichCurve.h"
 #include "TimerManager.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/PlayerController.h"
@@ -34,7 +37,7 @@
 ATODManager::ATODManager()
 {
 	PrimaryActorTick.bCanEverTick = true;
-	// 카메라/시퀀서 평가 이후에 앵커를 갱신해야 프레임 지연 없이 정렬된다.
+	// Update the anchor after camera/sequencer evaluation so it is aligned without a frame of lag.
 	PrimaryActorTick.TickGroup = TG_PostUpdateWork;
 
 	RuntimePPVComponent = CreateDefaultSubobject<UPostProcessComponent>(TEXT("RuntimePPVComponent"));
@@ -47,17 +50,27 @@ ATODManager::ATODManager()
 
 	CurveData = CreateDefaultSubobject<UTODCurveContainer>(TEXT("CurveData"));
 
-	FTODTimePoint DawnPoint; DawnPoint.State = ETODState::Dawn; DawnPoint.StartTime = 2.0f; TOD_State.Add(DawnPoint);
-	FTODTimePoint SunrisePoint; SunrisePoint.State = ETODState::Sunrise; SunrisePoint.StartTime = 6.0f; TOD_State.Add(SunrisePoint);
-	FTODTimePoint DayPoint; DayPoint.State = ETODState::Day; DayPoint.StartTime = 10.0f; TOD_State.Add(DayPoint);
-	FTODTimePoint SunsetPoint; SunsetPoint.State = ETODState::Sunset; SunsetPoint.StartTime = 14.0f; TOD_State.Add(SunsetPoint);
-	FTODTimePoint DuskPoint; DuskPoint.State = ETODState::Dusk; DuskPoint.StartTime = 18.0f; TOD_State.Add(DuskPoint);
-	FTODTimePoint NightPoint; NightPoint.State = ETODState::Night; NightPoint.StartTime = 20.0f; TOD_State.Add(NightPoint);
+	// Default gameplay states follow the default sunrise (5:00) and sunset (17:00).
+	FTODTimePoint DawnPoint; DawnPoint.State = ETODState::Dawn; DawnPoint.StartTime = 4.0f; TOD_State.Add(DawnPoint);
+	FTODTimePoint SunrisePoint; SunrisePoint.State = ETODState::Sunrise; SunrisePoint.StartTime = 5.0f; TOD_State.Add(SunrisePoint);
+	FTODTimePoint DayPoint; DayPoint.State = ETODState::Day; DayPoint.StartTime = 7.0f; TOD_State.Add(DayPoint);
+	FTODTimePoint SunsetPoint; SunsetPoint.State = ETODState::Sunset; SunsetPoint.StartTime = 16.0f; TOD_State.Add(SunsetPoint);
+	FTODTimePoint DuskPoint; DuskPoint.State = ETODState::Dusk; DuskPoint.StartTime = 17.0f; TOD_State.Add(DuskPoint);
+	FTODTimePoint NightPoint; NightPoint.State = ETODState::Night; NightPoint.StartTime = 18.5f; TOD_State.Add(NightPoint);
+
+	// Flat 1.0 speed curve by default. Without keys the curve would evaluate to 0 and stop time in packaged builds.
+	if (FRichCurve* SpeedCurve = CycleSpeedCurve.GetRichCurve())
+	{
+		SpeedCurve->AddKey(0.0f, 1.0f);
+		SpeedCurve->AddKey(24.0f, 1.0f);
+		SpeedCurve->PreInfinityExtrap = RCCE_Cycle;
+		SpeedCurve->PostInfinityExtrap = RCCE_Cycle;
+	}
 }
 
 // ======= System =========
 
-// 게임 시작
+// Game start
 void ATODManager::BeginPlay()
 {
 	Super::BeginPlay();
@@ -68,7 +81,7 @@ void ATODManager::BeginPlay()
 		{
 			if (ULevelSequencePlayer* SeqPlayer = Setting.SequenceActor->GetSequencePlayer())
 			{
-				// 모든 컷신 재생/정지/일시정지 될 때마다 상태 평가 함수 호출
+				// Re-evaluate the cinematic state whenever a sequence plays, stops or pauses.
 				SeqPlayer->OnPlay.AddUniqueDynamic(this, &ATODManager::EvaluateCinematicState);
 				SeqPlayer->OnStop.AddUniqueDynamic(this, &ATODManager::EvaluateCinematicState);
 				SeqPlayer->OnPause.AddUniqueDynamic(this, &ATODManager::EvaluateCinematicState);
@@ -76,16 +89,20 @@ void ATODManager::BeginPlay()
 		}
 	}
 
-	// FindComponents()는 BakeTODCurves() 내부에서도 호출되므로 여기서 중복 호출하지 않는다.
+	// A sequence may already be playing (auto play ran before this BeginPlay), so evaluate once now.
+	EvaluateCinematicState();
+
+	// FindComponents() is called inside BakeTODCurves(), so it is not called again here.
 	UpdateSunTimes();
 	SortTODDataArray();
 
 	BakeTODCurves();
+	ReportMissingComponents();
 	UpdateTOD(StartTime);
 	ApplyStaticSunMoonOffsets();
 	UpdatePivotRotation(StartTime);
 
-	// 0번째 프레임부터 정렬 상태로 시작
+	// Start aligned from the very first frame.
 	UpdateSkyAnchorPosition();
 	UpdateMoonMeshTransform();
 
@@ -121,16 +138,16 @@ void ATODManager::Tick(float DeltaSeconds)
 	const UWorld* World = GetWorld();
 	if (!World) return;
 
-	// 데디케이티드 서버는 화면을 렌더링하지 않으므로 뷰 추종/메쉬 트랜스폼 등
-	// 시각 전용 갱신은 아무도 보지 않는 값을 계산하는 순수 낭비다. 전부 건너뛴다.
+	// A dedicated server renders nothing, so view tracking, mesh transforms and other
+	// visual-only updates are skipped there.
 	const bool bIsDedicatedServer = World->GetNetMode() == NM_DedicatedServer;
 
-	// 앵커는 시간 정지/컷신/에디터 여부와 무관하게 항상 뷰를 따라간다. (서버 제외)
+	// The anchor always follows the view, regardless of pause/cinematic/editor state (except on servers).
 	const bool bAnchorMoved = !bIsDedicatedServer && UpdateSkyAnchorPosition();
 
 	if (!World->IsGameWorld())
 	{
-		// 에디터 뷰포트: 시간은 진행시키지 않고 앵커 이동분만 메쉬에 반영
+		// Editor viewport: time does not advance; only apply the anchor movement to the meshes.
 		if (bAnchorMoved)
 		{
 			UpdateMoonMeshTransform();
@@ -138,7 +155,7 @@ void ATODManager::Tick(float DeltaSeconds)
 		return;
 	}
 
-	if (bIsTimePaused)
+	if (IsTimePaused())
 	{
 		if (bAnchorMoved)
 		{
@@ -147,6 +164,7 @@ void ATODManager::Tick(float DeltaSeconds)
 		return;
 	}
 
+	UpdateSpeedBlend(DeltaSeconds);
 	const float Speed = CalculateCycleSpeed(CurrentSystemTime) * TimeDirection;
 
 	float NewTime = CurrentSystemTime + Speed * DeltaSeconds;
@@ -156,13 +174,14 @@ void ATODManager::Tick(float DeltaSeconds)
 		NewTime += 24.0f;
 	}
 
-	if (!bIsDedicatedServer)
+	// While a sequence overrides the visuals, it owns the sun/moon, so the pivot is left alone too.
+	if (!bIsDedicatedServer && !IsVisualOverridden())
 	{
 		UpdatePivotRotation(NewTime);
 	}
 
-	// CurrentSystemTime/상태(GetCurrentTODState 등 게임플레이 조회용)는 항상 갱신된다.
-	// 커브 평가·라이트 Set 등 시각 갱신은 UpdateTOD 내부에서 서버일 때 다시 한번 스킵된다.
+	// CurrentSystemTime (used by gameplay queries such as GetCurrentTODState) is always updated.
+	// Visual work (curve evaluation, light setters) is skipped inside UpdateTOD on servers.
 	UpdateTOD(NewTime);
 
 	if (!bIsDedicatedServer)
@@ -207,13 +226,14 @@ void ATODManager::SetMaterialVectorByName(
 	MID->SetVectorParameterValue(ParameterName, Value);
 }
 
-// 컷신 재생 상태에 따라 시간 흐름과 시각 요소 갱신 여부 결정
+// Decides, from the playing Target Cinematics, whether time is paused and visuals are overridden.
 void ATODManager::EvaluateCinematicState()
 {
-	bIsTimePaused = false;
+	// Only the cinematic flags are reset here; the user pause (bUserPaused) is never touched.
+	bCinematicPaused = false;
 	bIsVisualOverridden = false;
 
-	// 재생 중인 컷신 확인
+	// Check which sequences are playing.
 	for (const FTODCinematicSetting& Setting : TargetCinematics)
 	{
 		if (!IsValid(Setting.SequenceActor))
@@ -227,7 +247,7 @@ void ATODManager::EvaluateCinematicState()
 			continue;
 		}
 
-		if (Setting.bPauseTime) bIsTimePaused = true;
+		if (Setting.bPauseTime) bCinematicPaused = true;
 		if (Setting.bOverrideVisuals) bIsVisualOverridden = true;
 	}
 }
@@ -259,7 +279,7 @@ float ATODManager::GetCurrentTime() const
 
 void ATODManager::SetCurrentTime(float NewTime)
 {
-	CurrentSystemTime = NewTime;
+	CurrentSystemTime = WrapStartTime(NewTime);
 
 	UpdatePivotRotation(CurrentSystemTime);
 	UpdateTOD(CurrentSystemTime);
@@ -270,30 +290,8 @@ void ATODManager::SetCurrentTime(float NewTime)
 #endif
 }
 
-float ATODManager::CalculateCycleSpeed(float InTime)
+void ATODManager::UpdateSpeedBlend(float DeltaSeconds)
 {
-#if WITH_EDITOR
-	if (FRichCurve* RichCurve = CycleSpeedCurve.GetRichCurve())
-	{
-		if (RichCurve->GetNumKeys() == 0)
-		{
-			RichCurve->Reset();
-			RichCurve->AddKey(0.0f, 1.0f);
-			RichCurve->AddKey(24.0f, 1.0f);
-			RichCurve->PreInfinityExtrap = RCCE_Cycle;
-			RichCurve->PostInfinityExtrap = RCCE_Cycle;
-		}
-	}
-#endif
-
-	if (bIsTimePaused)
-	{
-		return 0.0f;
-	}
-
-	float SafeTime = FMath::Fmod(InTime, 24.0f);
-	if (SafeTime < 0.0f) SafeTime += 24.0f;
-
 	if (IsValid(PlayerRef) && PlayerRef->GetVelocity().SizeSquared() > 0.0)
 	{
 		TargetSpeed = ActiveDaySpeed;
@@ -303,27 +301,28 @@ float ATODManager::CalculateCycleSpeed(float InTime)
 		TargetSpeed = IdleDaySpeed;
 	}
 
-	float DeltaTime = GetWorld() ? GetWorld()->GetDeltaSeconds() : 0.0f;
-	CurrentSpeed = FMath::FInterpTo(CurrentSpeed, TargetSpeed, DeltaTime, InterpSpeed);
+	CurrentSpeed = FMath::FInterpTo(CurrentSpeed, TargetSpeed, DeltaSeconds, InterpSpeed);
+}
 
-	float BaseMultiplier = (DayCycleDuration > 0.0f) ? (24.0f / (DayCycleDuration * 60.0f)) : 0.0f;
+float ATODManager::CalculateCycleSpeed(float InTime) const
+{
+	if (IsTimePaused())
+	{
+		return 0.0f;
+	}
 
+	float SafeTime = FMath::Fmod(InTime, 24.0f);
+	if (SafeTime < 0.0f) SafeTime += 24.0f;
+
+	const float BaseMultiplier = (DayCycleDuration > 0.0f) ? (24.0f / (DayCycleDuration * 60.0f)) : 0.0f;
+
+	// A curve without keys evaluates to 0, which would stop time; treat it as a flat 1.0.
 	float CurveValue = 1.0f;
-	if (const FRichCurve* EvalCurve = CycleSpeedCurve.GetRichCurveConst())
+	const FRichCurve* EvalCurve = CycleSpeedCurve.GetRichCurveConst();
+	if (EvalCurve && EvalCurve->GetNumKeys() > 0)
 	{
 		CurveValue = EvalCurve->Eval(SafeTime);
 	}
-#if !WITH_EDITOR
-	else if (!CycleSpeedCurve.ExternalCurve)
-	{
-		static bool bWarnedMissingCycleSpeedCurve = false;
-		if (!bWarnedMissingCycleSpeedCurve)
-		{
-			bWarnedMissingCycleSpeedCurve = true;
-			UE_LOG(LogTemp, Warning, TEXT("[TODManager] CycleSpeedCurve has no ExternalCurve (UCurveFloat) assigned. Defaulting to 1.0."));
-		}
-	}
-#endif
 
 	return CurrentSpeed * BaseMultiplier * CurveValue;
 }
@@ -335,15 +334,26 @@ ETODState ATODManager::GetCurrentTODState(float InTime) const
 		return ETODState::Day;
 	}
 
-	for (int32 i = TOD_State.Num() - 1; i >= 0; --i)
+	const float SafeTime = WrapStartTime(InTime);
+
+	// Independent of array order: the entry with the latest StartTime <= SafeTime wins.
+	// Before the earliest entry, the latest entry of the previous day is still active.
+	int32 BestIndex = INDEX_NONE;
+	int32 LatestIndex = 0;
+	for (int32 i = 0; i < TOD_State.Num(); ++i)
 	{
-		if (InTime >= TOD_State[i].StartTime)
+		const float Start = TOD_State[i].StartTime;
+		if (Start <= SafeTime && (BestIndex == INDEX_NONE || Start >= TOD_State[BestIndex].StartTime))
 		{
-			return TOD_State[i].State;
+			BestIndex = i;
+		}
+		if (Start >= TOD_State[LatestIndex].StartTime)
+		{
+			LatestIndex = i;
 		}
 	}
 
-	return TOD_State.Last().State;
+	return TOD_State[BestIndex != INDEX_NONE ? BestIndex : LatestIndex].State;
 }
 
 bool ATODManager::IsTimeInState(float InTime, ETODState TargetState) const
@@ -458,13 +468,13 @@ void ATODManager::PrintTODDebugInfo()
 		CurrentSaturation.X, CurrentSaturation.Y, CurrentSaturation.Z
 	);
 
-	// 화면 출력
+	// Print on screen.
 	GEngine->AddOnScreenDebugMessage(1357, DebugPrintInterval + 0.1f, FColor::Yellow, DebugMsg);
 }
 
 FString ATODManager::GetFormattedTimeAsString(float InTime) const
 {
-	// 시간 0~24 보정
+	// Wrap to 0-24.
 	float SafeTime = FMath::Fmod(InTime, 24.0f);
 	if (SafeTime < 0.0f) SafeTime += 24.0f;
 	if (FMath::IsNearlyEqual(SafeTime, 24.0f, 0.001f)) SafeTime = 0.0f;
@@ -472,10 +482,10 @@ FString ATODManager::GetFormattedTimeAsString(float InTime) const
 	int32 Hours = FMath::FloorToInt(SafeTime);
 	int32 Minutes = FMath::FloorToInt((SafeTime - Hours) * 60.0f);
 
-	return FString::Printf(TEXT("%02d : %02d"), Hours, Minutes);
+	return FString::Printf(TEXT("%02d:%02d"), Hours, Minutes);
 }
 
-// 정렬
+// Sort Time Slots by time.
 void ATODManager::SortTODDataArray()
 {
 	if (TOD_DataArray.Num() < 2) return;
@@ -507,7 +517,7 @@ float ATODManager::GetScaledMoonDistance() const
 		return MoonDistance;
 	}
 
-	if (CachedMoonMeshRadius <= KINDA_SMALL_NUMBER || MoonMeshReferenceRadius <= KINDA_SMALL_NUMBER)
+	if (CachedMoonMeshRadius <= UE_KINDA_SMALL_NUMBER || MoonMeshReferenceRadius <= UE_KINDA_SMALL_NUMBER)
 	{
 		return MoonDistance;
 	}
@@ -531,12 +541,12 @@ void ATODManager::UpdateMoonMeshTransform()
 	MoonMesh->SetRelativeLocation(FVector(-ActualDistance, 0.0f, 0.0f));
 
 	const float BaseScale = FMath::Max(bOverrideMoonSourceScale ? OverriddenMoonSourceScale : GetMoonSourceScaleAtTime(CurrentSystemTime), 0.001f);
-	MoonMesh->SetRelativeScale3D(FVector((BaseScale * (ActualDistance / 100000.0f)))); // moon 크기 조절
+	MoonMesh->SetRelativeScale3D(FVector((BaseScale * (ActualDistance / 100000.0f)))); // Moon size.
 
 	if (IsValid(MoonGlowMesh) && IsValid(MeshPivotComponent))
 	{
 		const float GlowScale = FMath::Max(GetMoonGlowScaleAtTime(CurrentSystemTime), 0.001f);
-		MoonGlowMesh->SetRelativeScale3D(FVector((GlowScale * (ActualDistance / 100000.0f)))); // moon glow 크기 조절
+		MoonGlowMesh->SetRelativeScale3D(FVector((GlowScale * (ActualDistance / 100000.0f)))); // Moon glow size.
 	}
 }
 
@@ -544,6 +554,72 @@ void ATODManager::UpdateMoonMeshTransform()
 void ATODManager::BakeTODCurves()
 {
 	FTODCurveEvaluator::BakeTODCurves(this);
+
+	// Curves changed: make sure the next UpdateTOD re-applies everything even at the same time.
+	InvalidateEvaluationCache();
+
+	// The user-edit notification request is consumed by exactly one bake.
+	bNotifyOnNextBake = false;
+}
+
+void ATODManager::InvalidateEvaluationCache()
+{
+	LastEvaluatedTime = -1.0f;
+	TODSystem.InvalidateEvaluationCache();
+}
+
+void ATODManager::ReportMissingComponents()
+{
+	TArray<FString> Missing;
+	if (!IsValid(SunLightComponent)) Missing.Add(TEXT("Sun (Directional Light)"));
+	if (!IsValid(MoonLightComponent)) Missing.Add(TEXT("Moon (Directional Light)"));
+	if (!IsValid(SkyDomeMesh)) Missing.Add(TEXT("SkyDome (Static Mesh)"));
+	if (!IsValid(MoonMesh)) Missing.Add(TEXT("MoonMesh (Static Mesh)"));
+	if (!IsValid(MoonGlowMesh)) Missing.Add(TEXT("MoonGlow (Static Mesh)"));
+	if (!IsValid(PivotOrbitTiltComponent)) Missing.Add(TEXT("PivotOrbitTilt"));
+	if (!IsValid(PivotSunMoonComponent)) Missing.Add(TEXT("PivotSunMoon"));
+	if (!IsValid(MeshPivotComponent)) Missing.Add(TEXT("MeshPivot"));
+
+	const FString MissingList = FString::Join(Missing, TEXT(", "));
+
+	// Report each distinct problem only once per actor.
+	if (MissingList == LastReportedMissingComponents)
+	{
+		return;
+	}
+	LastReportedMissingComponents = MissingList;
+
+	if (Missing.Num() == 0)
+	{
+		return;
+	}
+
+	const UWorld* World = GetWorld();
+	if (!World || (World->WorldType != EWorldType::Editor && !World->IsGameWorld()))
+	{
+		// Skip Blueprint editor previews and other transient worlds.
+		return;
+	}
+
+	UE_LOG(LogFluidTOD, Warning,
+		TEXT("Fluid TOD: no component tagged %s on %s. Those parts of the sky will not update. Add the component tags (see the documentation)."),
+		*MissingList, *GetActorNameOrLabel());
+
+#if WITH_EDITOR
+	if (World->WorldType == EWorldType::Editor)
+	{
+		FNotificationInfo Info(FText::Format(
+			NSLOCTEXT("FluidTOD", "MissingComponentTags", "Fluid TOD: no component tagged {0} on {1}. Those parts of the sky will not update. See Quick Start, section 10 (component tags)."),
+			FText::FromString(MissingList),
+			FText::FromString(GetActorNameOrLabel())));
+		Info.ExpireDuration = 8.0f;
+		TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info);
+		if (Item.IsValid())
+		{
+			Item->SetCompletionState(SNotificationItem::CS_Fail);
+		}
+	}
+#endif
 }
 
 void ATODManager::ApplyPPVBlending(float CurrentTime)
@@ -571,7 +647,7 @@ void ATODManager::GetTODSettingsAtTime(
 }
 
 // =========================================================
-// Sky Anchor: 활성 뷰 추종
+// Sky Anchor: follow the active view
 // =========================================================
 
 bool ATODManager::GetActiveViewLocation(FVector& OutViewLocation) const
@@ -581,8 +657,8 @@ bool ATODManager::GetActiveViewLocation(FVector& OutViewLocation) const
 
 	if (World->IsGameWorld())
 	{
-		// Camera Cut 트랙 / CineCamera / Movie Render Queue 모두
-		// 로컬 플레이어의 뷰 타겟을 거치므로 PlayerCameraManager 하나로 커버된다.
+		// Camera Cut tracks, CineCameras and Movie Render Queue all go through the local
+		// player's view target, so the PlayerCameraManager covers every case.
 		for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
 		{
 			APlayerController* PC = It->Get();
@@ -613,8 +689,8 @@ bool ATODManager::GetActiveViewLocation(FVector& OutViewLocation) const
 		return false;
 	}
 
-	// 시퀀서 프리뷰 시 레벨 뷰포트는 씨네카메라에 락되므로
-	// 뷰포트 클라이언트의 ViewLocation 이 곧 씨네카메라 위치가 된다.
+	// During Sequencer preview the level viewport is locked to the cine camera,
+	// so the viewport client's ViewLocation is the cine camera location.
 	const FLevelEditorViewportClient* Client = GCurrentLevelEditingViewportClient;
 
 	if (!Client || !Client->IsPerspective() || Client->GetWorld() != World)
@@ -668,7 +744,7 @@ bool ATODManager::UpdateSkyAnchorPosition()
 	}
 
 #if WITH_EDITOR
-	// Undo/Redo 중 트랜스폼을 건드리면 트랜잭션이 오염된다.
+	// Touching transforms during Undo/Redo would corrupt the transaction.
 	if (GIsTransacting)
 	{
 		return false;
@@ -743,6 +819,8 @@ float ATODManager::GetSunIntensity(float InTime) const
 
 float ATODManager::GetFinalSpeed(float InTime)
 {
+	// Side-effect free: the speed blend is advanced only in Tick (UpdateSpeedBlend).
+	// The x50 scale is kept for the Blueprint display that consumes this value.
 	return CalculateCycleSpeed(CurrentSystemTime) * 50.0f;
 }
 
@@ -791,7 +869,7 @@ void ATODManager::ApplyStaticSunMoonOffsets()
 	//UpdateMoonMeshTransform();
 }
 
-// 태양 방위각 변경 Setter
+// Sunrise direction (azimuth) setter
 void ATODManager::SetSunAzimuthOffset(float InAzimuthOffset)
 {
 	SunAzimuthOffset = InAzimuthOffset;
@@ -844,7 +922,7 @@ void ATODManager::UpdateSunTimes()
 }
 
 // =========================================================
-// 에디터 전용 기능 (패키징 시 완전 제외)
+// Editor-only features (compiled out of packaged builds)
 // =========================================================
 
 #if WITH_EDITOR
@@ -855,10 +933,29 @@ void ATODManager::OnConstruction(const FTransform& Transform)
 	if (GetWorld() &&
 		GetWorld()->WorldType == EWorldType::Editor)
 	{
+		const bool bWasMoved =
+			!GetActorLocation().IsNearlyZero() ||
+			!GetActorRotation().IsNearlyZero() ||
+			!GetActorScale3D().Equals(FVector::OneVector);
+
+		if (bWasMoved && !bOriginSnapNotified)
+		{
+			// Tell the user once per actor why the actor jumped back, instead of snapping silently.
+			bOriginSnapNotified = true;
+			const FText Message = FText::FromString(TEXT(
+				"Fluid TOD always sits at the world origin, so it was moved there. "
+				"The sky follows the camera automatically; you don't need to move it."));
+			UE_LOG(LogFluidTOD, Log, TEXT("%s (%s)"), *Message.ToString(), *GetActorNameOrLabel());
+			FluidTOD::ShowThrottledNotification(Message, TEXT("FluidTOD.OriginSnap"), 2.0f, 5.0f);
+		}
+
 		SetActorLocation(FVector::ZeroVector);
 		SetActorRotation(FRotator::ZeroRotator);
 		SetActorScale3D(FVector::OneVector);
 	}
+
+	// Keep the read-only HH:MM display in step with Start Time (older levels may hold another format).
+	StartTimeDisplay = GetFormattedTimeAsString(StartTime);
 
 	RequestDeferredRebake();
 
@@ -889,6 +986,7 @@ void ATODManager::RequestDeferredRebake()
 
 				Manager->bRebakeRequested = false;
 				Manager->BakeTODCurves();
+				Manager->ReportMissingComponents();
 				Manager->UpdateTOD(Manager->StartTime);
 				Manager->ApplyStaticSunMoonOffsets();
 				Manager->UpdatePivotRotation(Manager->StartTime);
@@ -903,6 +1001,7 @@ void ATODManager::RequestDeferredRebake()
 	bRebakeRequested = false;
 
 	BakeTODCurves();
+	ReportMissingComponents();
 	UpdateTOD(StartTime);
 	ApplyStaticSunMoonOffsets();
 	UpdatePivotRotation(StartTime);
@@ -959,7 +1058,7 @@ void ATODManager::BeginDestroy()
 	Super::BeginDestroy();
 }
 
-// 저장 직전: 뷰 추종으로 밀려난 앵커 오프셋이 레벨에 직렬화되지 않도록 원점 복귀
+// Before saving: move the anchor back to the origin so the view-follow offset is not serialized into the level.
 void ATODManager::OnPreSaveWorld(UWorld* InWorld, FObjectPreSaveContext InContext)
 {
 	if (InWorld != GetWorld())
@@ -999,11 +1098,10 @@ void ATODManager::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedE
 
 	if (PropertyName == GET_MEMBER_NAME_CHECKED(ATODManager, LoadPreset))
 	{
-		LoadSelectedPreset(); // 내부에서 이미 BakeTODCurves()까지 수행함
+		LoadSelectedPreset(); // Already runs BakeTODCurves() internally.
 
-		// RequestDeferredRebake()를 그대로 쓰면 BakeTODCurves()가 한 번 더 실행되어
-		// (컴포넌트 재탐색 + 전체 커브 재생성) 위와 완전히 중복되므로,
-		// 여기서 빠진 후속 처리만 직접 호출한다.
+		// RequestDeferredRebake() would run BakeTODCurves() a second time (component search +
+		// full curve rebuild), duplicating the work above, so only the remaining steps are called here.
 		UpdateMoonMeshTransform();
 		ApplyStaticSunMoonOffsets();
 		UpdatePivotRotation(CurrentSystemTime);
@@ -1022,7 +1120,7 @@ void ATODManager::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedE
 
 	if (PropertyName == GET_MEMBER_NAME_CHECKED(ATODManager, StartTime))
 	{
-		// Start Time 슬라이더 순환
+		// Wrap the Start Time slider.
 		StartTime = WrapStartTime(StartTime);
 		CurrentSystemTime = StartTime;
 
@@ -1038,7 +1136,7 @@ void ATODManager::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedE
 	}
 
 	// =========================================================================
-	//  Latitude / Longitude / Season 변경 시 일출·일몰 재계산 + 뷰포트 즉시 업데이트
+	//  Latitude / Longitude / Season changed: recalculate sunrise/sunset and refresh the viewport
 	// =========================================================================
 	if (
 		PropertyName == GET_MEMBER_NAME_CHECKED(ATODManager, Latitude) ||
@@ -1057,6 +1155,8 @@ void ATODManager::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedE
 		return;
 	}
 
+	// A committed Details edit: the resulting bake may show notifications about the data.
+	bNotifyOnNextBake = true;
 	RequestDeferredRebake();
 }
 
@@ -1083,7 +1183,7 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 			->GetValue()
 			->GetFName();
 
-		// Interactive 여부
+		// True while dragging a slider.
 		const bool bIsInteractive =
 			!!(PropertyChangedEvent.ChangeType & EPropertyChangeType::Interactive);
 
@@ -1098,19 +1198,37 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 				(ChangeType & EPropertyChangeType::ArrayClear) ||
 				(ChangeType & EPropertyChangeType::Duplicate);
 
-			// 배열 변경 시, Time 값이 겹치지 않도록 조정
+			// Array changed: make sure no two slots share the same time.
 			if (bArrayChanged)
 			{
 				const int32 ChangedIndex = PropertyChangedEvent.GetArrayIndex(
 					GET_MEMBER_NAME_CHECKED(ATODManager, TOD_DataArray).ToString());
+
+				// AD-07: a slot added with "+" or Insert starts as a copy of its neighbour (the previous
+				// slot, or the next one when inserted at index 0) instead of hard-coded daytime defaults,
+				// so adding a slot does not flash noon lighting. The time is then nudged past the
+				// neighbour by the collision loop below. Duplicate already copies, so it is skipped.
+				if ((ChangeType & EPropertyChangeType::ArrayAdd) &&
+					TOD_DataArray.IsValidIndex(ChangedIndex) &&
+					TOD_DataArray.Num() > 1)
+				{
+					const int32 SourceIndex = (ChangedIndex > 0) ? ChangedIndex - 1 : ChangedIndex + 1;
+					if (TOD_DataArray.IsValidIndex(SourceIndex))
+					{
+						FTODMasterData NewSlot = TOD_DataArray[SourceIndex];
+						NewSlot.Name = FTODMasterData().Name;
+						NewSlot.PPV = nullptr; // Avoid binding one PPV to two slots by accident.
+						TOD_DataArray[ChangedIndex] = NewSlot;
+					}
+				}
 
 				if (TOD_DataArray.IsValidIndex(ChangedIndex))
 				{
 					const float BoundaryTolerance = 0.001f;
 					bool bCollision = true;
 
-					// TOD_DataArray.Num()번 시도해도 못 풀리면(예: Time이 24.0f에 막혀 더 이상
-					// 전진할 수 없는 경우) 무한 루프에 빠지므로 시도 횟수를 제한한다.
+					// Limit the attempts to TOD_DataArray.Num(): if the time is stuck at 24.0 and cannot
+					// move forward any more, an unbounded loop would never end.
 					int32 SafetyCounter = TOD_DataArray.Num();
 
 					while (bCollision && SafetyCounter-- > 0)
@@ -1132,7 +1250,7 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 				}
 			}
 			else if (
-				!bIsInteractive &&   // 값이 확정된 경우만 검사
+				!bIsInteractive &&   // Only validate committed values.
 				PropertyChangedEvent.Property &&
 				PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(FTODMasterData, Time))
 			{
@@ -1174,16 +1292,16 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 								TOD_DataArray[ChangedIndex].Time = bIsZero ? 0.01f : 23.99f;
 							}
 
-							FNotificationInfo Info(FText::FromString(TEXT(
-								"0 and 24 represent the same time and cannot coexist. "
-								"Input reverted because the opposite boundary already exists.")));
-							Info.ExpireDuration = 4.0f;
-							FSlateNotificationManager::Get().AddNotification(Info);
+							const FText Message = FText::FromString(TEXT(
+								"0:00 and 24:00 are the same time, and another slot already uses it. "
+								"Time was reverted; choose a different hour."));
+							UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Message.ToString());
+							FluidTOD::ShowThrottledNotification(Message, TEXT("FluidTOD.SlotTimeReverted"), 2.0f, 4.0f);
 						}
 					}
 					else
 					{
-						// 0/24 경계가 아닌 일반 슬롯끼리의 Time 중복 검사
+						// Duplicate-time check between regular slots (not the 0/24 boundary).
 						bool bConflict = false;
 						for (int32 i = 0; i < TOD_DataArray.Num(); ++i)
 						{
@@ -1207,17 +1325,21 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 								TOD_DataArray[ChangedIndex].Time = FMath::Clamp(NewTime + 0.1f, 0.0f, 24.0f);
 							}
 
-							FNotificationInfo Info(FText::FromString(TEXT(
-								"Another slot already uses this time. "
-								"Input reverted to avoid overwriting its data.")));
-							Info.ExpireDuration = 4.0f;
-							FSlateNotificationManager::Get().AddNotification(Info);
+							const FText Message = FText::FromString(TEXT(
+								"Another Time Slot already uses this time. "
+								"Time was reverted; choose a different hour."));
+							UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Message.ToString());
+							FluidTOD::ShowThrottledNotification(Message, TEXT("FluidTOD.SlotTimeReverted"), 2.0f, 4.0f);
 						}
 					}
 				}
 
 			}
 
+			if (!bIsInteractive)
+			{
+				bNotifyOnNextBake = true;
+			}
 			RequestDeferredRebake();
 		}
 		else if (ActiveMemberName == GET_MEMBER_NAME_CHECKED(ATODManager, TOD_State))
@@ -1331,6 +1453,7 @@ void ATODManager::OnExternalPropertyChanged(
 			}
 
 			WeakThis->bPendingPPVUpdate = false;
+			WeakThis->InvalidateEvaluationCache();
 			WeakThis->UpdateTOD(WeakThis->CurrentSystemTime);
 			WeakThis->ForceViewportRedraw();
 		});
@@ -1340,6 +1463,26 @@ void ATODManager::PostEditMove(bool bFinished)
 {
 	Super::PostEditMove(bFinished);
 
+	// Only rebake once the drag is finished; intermediate move events would rebake every frame.
+	if (bFinished)
+	{
+		RequestDeferredRebake();
+	}
+}
+
+void ATODManager::PostEditUndo()
+{
+	Super::PostEditUndo();
+
+	// Undo/Redo restored TOD_DataArray / CurveData. Rebuild the curves and force a full re-apply,
+	// otherwise the evaluation cache keeps showing the pre-undo lighting.
+	// Deferred to the next editor tick so nothing is modified while the transaction is being applied.
+	if (!IsValidChecked(this) || IsActorBeingDestroyed())
+	{
+		return;
+	}
+
+	InvalidateEvaluationCache();
 	RequestDeferredRebake();
 }
 

@@ -24,23 +24,35 @@ class UMaterialInstanceDynamic;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnTODDataChangedSignature);
 
-// 시퀀서별 TOD 제어 옵션 설정 구조체
+/** How the TOD actor reacts while a specific Level Sequence is playing. */
 USTRUCT(BlueprintType)
 struct FTODCinematicSetting
 {
     GENERATED_BODY()
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cinematic")
+    /** Level Sequence actor to watch. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sequencer")
     TObjectPtr<class ALevelSequenceActor> SequenceActor;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cinematic", meta = (Tooltip = "Pauses TOD time progression during sequence playback."))
+    /** Pauses time of day progression while this sequence is playing. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sequencer")
     bool bPauseTime = true;
 
-    UPROPERTY(BlueprintReadWrite, Category = "Cinematic", meta = (Tooltip = "Stops TOD visual updates to allow sequence-based overrides."))
+    /** Stops Fluid TOD lighting updates while this sequence is playing, so the sequence can animate the lights itself. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Sequencer", meta = (DisplayName = "Override Visuals"))
     bool bOverrideVisuals = true;
 };
 
-UCLASS(BlueprintType, meta = (HideFunctions = "SetStartTime"))
+/**
+ * Base class of the Fluid TOD actor. It does nothing on its own:
+ * place BP_Fluid_TOD_System, or a Blueprint child whose components carry the
+ * Sun, Moon, SkyDome, MoonMesh, MoonGlow, PivotOrbitTilt, PivotSunMoon and MeshPivot tags.
+ * The actor always sits at the world origin; the sky follows the camera automatically, so you don't need to move it.
+ */
+UCLASS(Abstract, BlueprintType, Blueprintable,
+    meta = (DisplayName = "Fluid TOD Manager (Base)",
+        ShortTooltip = "Base class. Place BP_Fluid_TOD_System instead.",
+        HideFunctions = "SetStartTime"))
 class FLUID_TOD_API ATODManager : public AActor
 {
     GENERATED_BODY()
@@ -52,34 +64,279 @@ public:
     // Events / Delegates
     // =========================================================================
 
-    UPROPERTY(BlueprintAssignable, Category = "TOD|Events")
+    /** Broadcast after Time Slots or Gameplay States are edited in the Details panel. */
+    UPROPERTY(BlueprintAssignable, Category = "Fluid TOD|Events")
     FOnTODDataChangedSignature OnTODDataChanged;
 
-    UFUNCTION(BlueprintImplementableEvent, Category = "TOD|Events")
+    /** Called after the lighting is updated for a new time. Use it to drive your own materials. */
+    UFUNCTION(BlueprintImplementableEvent, Category = "Fluid TOD|Events")
     void OnUpdateCustomMaterials(float CurrentTime);
 
     // =========================================================================
-    // Sequence Override
+    // Properties: Time
+    // =========================================================================
+public:
+    /** Start Time shown as HH:MM. */
+    UPROPERTY(VisibleAnywhere, Category = "Fluid TOD|Time",
+        meta = (DisplayName = "Start Time (HH:MM)", DisplayPriority = "1"))
+    FString StartTimeDisplay = TEXT("12:00");
+
+    /** Time of day (hours, 0-24) when the game starts. Also the time previewed in the editor viewport. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Time",
+        meta = (DisplayName = "Start Time (Game & Editor Preview)", UIMin = "0.0", UIMax = "24.0", ForceUnits = "Hours",
+            DisplayPriority = "2", NonInterp))
+    float StartTime = 12.0f;
+
+    /** Real-time minutes for one 24h cycle at speed multiplier 1.0. Actual speed = this x Speed Multiplier (Idle/Moving) x Speed Over Day. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Time",
+        meta = (DisplayName = "Day Length (Minutes)", ClampMin = "0.1", ClampMax = "360.0", UIMin = "1.0", UIMax = "120.0", ForceUnits = "Minutes"))
+    float DayCycleDuration = 20.0f;
+
+    /** Time speed multiplier while the player character is idle. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Time",
+        meta = (DisplayName = "Speed Multiplier (Player Idle)", ClampMin = "0.0", ClampMax = "50.0", UIMin = "0.0", UIMax = "10.0"))
+    float IdleDaySpeed = 1.0f;
+
+    /** Time speed multiplier while the player character is moving. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Time",
+        meta = (DisplayName = "Speed Multiplier (Player Moving)", ClampMin = "0.1", ClampMax = "50.0", UIMin = "0.1", UIMax = "10.0"))
+    float ActiveDaySpeed = 1.0f;
+
+    /** How quickly the speed blends between the Idle and Moving multipliers. Higher = faster switch, lower = smoother. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Fluid TOD|Time",
+        meta = (DisplayName = "Speed Blend Rate", ClampMin = "0.01", UIMin = "0.1", UIMax = "10.0"))
+    float InterpSpeed = 2.0f;
+
+    /** Speed multiplier over the day. X: hour (0-24), Y: multiplier. An empty curve counts as 1.0. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Fluid TOD|Time",
+        meta = (DisplayName = "Speed Over Day"))
+    FRuntimeFloatCurve CycleSpeedCurve;
+
+    /** 1 = time flows forward, -1 = time flows backward. */
+    UPROPERTY(BlueprintReadWrite, Category = "Fluid TOD|Time")
+    float TimeDirection = 1.0f;
+
+protected:
+    /** Player character used to choose between the Idle and Moving speed multipliers. */
+    UPROPERTY(BlueprintReadWrite, Category = "Fluid TOD|Time", meta = (AllowPrivateAccess = "true"))
+    TObjectPtr<class ACharacter> PlayerRef;
+
+    // =========================================================================
+    // Properties: Time Slots
+    // =========================================================================
+public:
+    /** Lighting values per hour. Values between slots are interpolated. A slot at 0:00 is recommended. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Time Slots",
+        meta = (DisplayName = "Time Slots", DisplayPriority = "3", TitleProperty = "{Name} ({Time}h)"))
+    TArray<FTODMasterData> TOD_DataArray;
+
+    /** Generated from Time Slots. You can drag existing keys up/down; to add a key, add a Time Slot. Keys at 0:00/24:00 without a 0:00 slot, and keys forced to 0 by Directional Light Mode, snap back. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Instanced, Category = "Fluid TOD|Time Slots",
+        meta = (DisplayName = "Baked Curves (auto-generated)"))
+    TObjectPtr<UTODCurveContainer> CurveData;
+
+    /** Cached PPV blend data for runtime evaluation. */
+    TArray<FTODPPVEntry> CachedPPVBlendData;
+
+    // =========================================================================
+    // Properties: Presets
+    // =========================================================================
+
+    /** Preset linked to this TOD. Choosing one REPLACES all Time Slots (Ctrl+Z to undo). PPV links are kept only for slots at the same hour. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Presets",
+        meta = (DisplayName = "Active Preset"))
+    TObjectPtr<UTODPresetData> LoadPreset;
+
+    bool bApplyPresetCurveModesOnNextBake = false;
+
+    // =========================================================================
+    // Properties: Sun & Moon Path
+    // =========================================================================
+
+    /** Controls sunrise/sunset timing and sun altitude. Artistic setting, not physically accurate. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Sun & Moon Path",
+        meta = (ClampMin = "-90.0", ClampMax = "90.0", UIMin = "-60.0", UIMax = "60.0", ForceUnits = "Degrees"))
+    float Latitude = 45.0f;
+
+    /** Shifts local solar time (1 degree = 4 minutes). Moves solar noon without changing the length of the day. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Sun & Moon Path",
+        meta = (ClampMin = "-180.0", ClampMax = "180.0", UIMin = "-180.0", UIMax = "180.0", ForceUnits = "Degrees"))
+    float Longitude = 15.0f;
+
+    /** Sets the sun's declination (Spring/Autumn = 0 deg, Summer = +23.45 deg, Winter = -23.45 deg), affecting sunrise/sunset times and sun altitude. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Sun & Moon Path")
+    ETODSeason Season = ETODSeason::Spring;
+
+    /** Compass direction (degrees) the sun and moon rise from. Artistic offset; does not change sunrise/sunset hours. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Sun & Moon Path",
+        meta = (DisplayName = "Sunrise Direction", ClampMin = "-360.0", ClampMax = "360.0", UIMin = "-180.0", UIMax = "180.0", ForceUnits = "Degrees"))
+    float SunAzimuthOffset = -90.0f;
+
+    /** Sets Sunrise Direction and applies it immediately. */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD", meta = (DisplayName = "Set Sunrise Direction"))
+    void SetSunAzimuthOffset(float InAzimuthOffset);
+
+    /** Sunrise hour (0-24) calculated from Latitude, Longitude and Season. */
+    UPROPERTY(BlueprintReadOnly, Category = "Fluid TOD|Sun & Moon Path", meta = (DisplayName = "Sunrise Hour"))
+    float CalculatedSunriseTime = 5.0f;
+
+    /** Sunset hour (0-24) calculated from Latitude, Longitude and Season. */
+    UPROPERTY(BlueprintReadOnly, Category = "Fluid TOD|Sun & Moon Path", meta = (DisplayName = "Sunset Hour"))
+    float CalculatedSunsetTime = 17.0f;
+
+    /** Sunrise time calculated from Latitude, Longitude and Season. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fluid TOD|Sun & Moon Path",
+        meta = (DisplayName = "Sunrise (HH:MM)"))
+    FString SunriseTime = TEXT("05:00");
+
+    /** Sunset time calculated from Latitude, Longitude and Season. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Fluid TOD|Sun & Moon Path",
+        meta = (DisplayName = "Sunset (HH:MM)"))
+    FString SunsetTime = TEXT("17:00");
+
+    FRotator MoonLocalRotationOffset = FRotator(0.0f, 180.0f, 0.0f);
+
+    // =========================================================================
+    // Properties: Moon
+    // =========================================================================
+
+    /** Uses one fixed moon size instead of the per-slot Moon Source Scale. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Moon",
+        meta = (DisplayName = "Use Constant Moon Size", InlineEditConditionToggle))
+    bool bOverrideMoonSourceScale = true;
+
+    /** When enabled, uses this fixed moon size and ignores 'Moon Source Scale' in every Time Slot. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Moon",
+        meta = (DisplayName = "Constant Moon Size", EditCondition = "bOverrideMoonSourceScale",
+            ClampMin = "0.0", UIMin = "0.0", UIMax = "10.0"))
+    float OverriddenMoonSourceScale = 0.5f;
+
+    /** Distance of the moon mesh from the sky center. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Moon",
+        meta = (ClampMin = "0.0", UIMin = "1000.0", UIMax = "200000.0", ForceUnits = "Centimeters"))
+    float MoonDistance = 50000.0f;
+
+    /** Not functional in this version; kept for compatibility. */
+    UPROPERTY(BlueprintReadWrite, Category = "Fluid TOD|Advanced")
+    bool bAutoScaleMoonDistanceByMeshSize = true;
+
+    /** Not functional in this version; kept for compatibility. */
+    UPROPERTY(BlueprintReadWrite, Category = "Fluid TOD|Advanced", meta = (ClampMin = "1.0"))
+    float MoonMeshReferenceRadius = 100.0f;
+
+    /** Moon mesh scale for the given hour (includes the Constant Moon Size override and distance). */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced")
+    float GetCalculatedMoonScale(float InTime) const;
+
+    /** Places and scales the moon and moon glow meshes for the current time. */
+    void UpdateMoonMeshTransform();
+
+private:
+    float GetScaledMoonDistance() const;
+
+    // =========================================================================
+    // Properties: Post Process
+    // =========================================================================
+public:
+    /**
+     * Eases the cross-fade between two Time Slot Post Process Volumes (slow at both ends, faster in
+     * the middle) so grading follows the lighting curves more naturally. The start and end values are
+     * unchanged; off = linear blend.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Fluid TOD|Post Process",
+        meta = (DisplayName = "Smooth Post Process Blend"))
+    bool bSmoothPostProcessBlend = true;
+
+    /** Exposure offset (EV) over the day, added to the blended Post Process Exposure Compensation. X: hour (0-24). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Post Process",
+        meta = (DisplayName = "Exposure Offset (EV)"))
+    FRuntimeFloatCurve PPV_ExposureCompensationCurve;
+
+    /** Multiplier over the day applied to the blended Post Process Bloom Intensity. X: hour (0-24). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Post Process",
+        meta = (DisplayName = "Bloom Multiplier"))
+    FRuntimeFloatCurve PPV_BrightnessCompensationCurve;
+
+    /** White temperature offset (Kelvin) over the day, added to the blended Post Process White Temp. X: hour (0-24). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Post Process",
+        meta = (DisplayName = "White Temp Offset (K, added)"))
+    FRuntimeFloatCurve PPV_WhiteTempCompensationCurve;
+
+    /** RGBA multiplier over the day applied to the blended Post Process Color Saturation. X: hour (0-24). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Post Process",
+        meta = (DisplayName = "Saturation Multiplier"))
+    FRuntimeCurveLinearColor PPV_ColorGradingCompensationCurve;
+
+    // =========================================================================
+    // Properties: Gameplay States
+    // =========================================================================
+
+    /** Hours at which each gameplay state begins. Each state can be used once (max 6). Used by Get Current TOD State. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Gameplay States",
+        meta = (DisplayName = "Gameplay States", TitleProperty = "State", NonInterp))
+    TArray<FTODTimePoint> TOD_State;
+
+    // =========================================================================
+    // Properties: Sequencer
     // =========================================================================
 protected:
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Sequencer")
+    /** Level Sequences that pause time and/or override lighting while they play. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Sequencer",
+        meta = (TitleProperty = "SequenceActor"))
     TArray<FTODCinematicSetting> TargetCinematics;
 
-    bool bIsTimePaused = false;
+    // Paused by the user (console, Blueprint). Kept separate so sequence play/stop never unpauses it.
+    bool bUserPaused = false;
+    // Paused by a playing sequence in TargetCinematics.
+    bool bCinematicPaused = false;
     bool bIsVisualOverridden = false;
 
 public:
+    /** Re-evaluates which Target Cinematics are playing. Bound to sequence play/stop/pause events. */
     UFUNCTION()
     void EvaluateCinematicState();
 
     bool IsVisualOverridden() const { return bIsVisualOverridden; }
-    bool IsTimePaused() const { return bIsTimePaused; }
+
+    /** True if time is paused by the user or by a playing sequence. */
+    bool IsTimePaused() const { return bUserPaused || bCinematicPaused; }
 
     // =========================================================================
-    // Components
+    // Properties: Advanced
+    // =========================================================================
+
+    /** Recommended ON. Keeps the sun/moon rig centered on the active camera so the moon stays aligned with its light direction when the camera moves far. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Advanced",
+        meta = (DisplayName = "Keep Sky Centered on Camera"))
+    bool bSkyFollowsActiveView = true;
+
+    /** Also follow the active level editor viewport camera outside of PIE. Only one viewport can be correct at a time. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Advanced",
+        meta = (DisplayName = "Also Follow Editor Viewport", EditCondition = "bSkyFollowsActiveView"))
+    bool bFollowEditorViewport = true;
+
+    /** Moves the sky rig to the active view. Returns true if it moved. */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced")
+    bool UpdateSkyAnchorPosition();
+
+    /** Location of the active view: the player camera in game (includes Camera Cuts and Movie Render Queue), the active level viewport in the editor. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced")
+    bool GetActiveViewLocation(FVector& OutViewLocation) const;
+
+    /** Angle (degrees) between the moon light direction and the moon mesh as seen from the active view. 0 = perfectly aligned. Debug helper. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced")
+    float GetMoonAlignmentErrorDeg() const;
+
+private:
+    void ResetSkyAnchorToActorOrigin();
+
+    // =========================================================================
+    // Components (found by tag in FindComponents)
     // =========================================================================
 public:
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TOD", meta = (AllowPrivateAccess = "true"))
+    /** Post process component that receives the blended Time Slot post process settings. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, AdvancedDisplay, Category = "Fluid TOD|Advanced",
+        meta = (DisplayName = "Runtime PPV", AllowPrivateAccess = "true"))
     TObjectPtr<class UPostProcessComponent> RuntimePPVComponent;
 
     UPROPERTY()
@@ -106,307 +363,141 @@ public:
     UPROPERTY()
     TObjectPtr<class USceneComponent> MeshPivotComponent;
 
-    UPROPERTY(BlueprintReadOnly, Category = "TOD|Material")
+    /** Sky dome mesh (component tagged 'SkyDome'). */
+    UPROPERTY(BlueprintReadOnly, Category = "Fluid TOD|Material")
     TObjectPtr<UStaticMeshComponent> SkyDomeMesh;
 
-    UPROPERTY(BlueprintReadOnly, Category = "TOD|Material")
+    /** Moon mesh (component tagged 'MoonMesh'). */
+    UPROPERTY(BlueprintReadOnly, Category = "Fluid TOD|Material")
     TObjectPtr<UStaticMeshComponent> MoonMesh;
 
-    UPROPERTY(BlueprintReadWrite, Category = "TOD|Material")
+    /** Dynamic material instance of the moon mesh. */
+    UPROPERTY(BlueprintReadWrite, Category = "Fluid TOD|Material")
     TObjectPtr<UMaterialInstanceDynamic> MoonMaterialInstance;
 
-    UPROPERTY(BlueprintReadOnly, Category = "TOD|Material")
+    /** Moon glow (halo) mesh (component tagged 'MoonGlow'). */
+    UPROPERTY(BlueprintReadOnly, Category = "Fluid TOD|Material")
     TObjectPtr<UStaticMeshComponent> MoonGlowMesh;
 
-    UPROPERTY(BlueprintReadWrite, Category = "TOD|Material")
+    /** Dynamic material instance of the moon glow mesh. */
+    UPROPERTY(BlueprintReadWrite, Category = "Fluid TOD|Material")
     TObjectPtr<UMaterialInstanceDynamic> MoonGlowMaterialInstance;
 
-    UPROPERTY(BlueprintReadWrite, Category = "TOD|Material")
+    /** Dynamic material instance of the sky dome mesh. */
+    UPROPERTY(BlueprintReadWrite, Category = "Fluid TOD|Material")
     TObjectPtr<UMaterialInstanceDynamic> SkyMaterialInstance;
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Material")
+    /** Sets a scalar parameter on the sky dome material (bSkyDome = true) or the moon material (bSkyDome = false). */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Material")
     void SetMaterialScalarByName(FName ParameterName, float Value, bool bSkyDome);
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Material")
+    /** Sets a vector parameter on the sky dome material (bSkyDome = true) or the moon material (bSkyDome = false). */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Material")
     void SetMaterialVectorByName(FName ParameterName, FLinearColor Value, bool bSkyDome);
 
     // =========================================================================
-    // Properties: TOD Base Settings
-    // =========================================================================
-public:
-    UPROPERTY(VisibleAnywhere, Category = "TOD",
-        meta = (DisplayPriority = "1", ToolTip = "Read-only display of the configured start time."))
-    FString StartTimeDisplay = TEXT("12 : 00");
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD",
-        meta = (UIMin = "0.0", UIMax = "24.0",
-            DisplayPriority = "2", NonInterp, ToolTip = "Initial time of day when the game starts. 0-24"))
-    float StartTime = 12.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD",
-        meta = (DisplayPriority = "3", TitleProperty = "Name",
-            ToolTip = "TOD Data array containing all time-of-day settings."))
-    TArray<FTODMasterData> TOD_DataArray;
-
-    /// Cached PPV Blend Data for runtime evaluation
-    TArray<FTODPPVEntry> CachedPPVBlendData;
-
-    // =========================================================================
-    // Properties: Speed, Time, and Cycle
+    // Time API
     // =========================================================================
 public:
     float CurrentSystemTime = 0.0f;
 
-    UFUNCTION(BlueprintPure, Category = "TOD|Time")
+    /** Returns Start Time (hours, 0-24). */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD")
     float GetStartTime() const;
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Time")
+    /** Sets Start Time (wrapped to 0-24) and jumps to it. */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD")
     void SetStartTime(float NewTime);
 
-    UFUNCTION(BlueprintPure, Category = "TOD|Time")
+    /** Returns the current time of day in hours (0-24). */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD",
+        meta = (DisplayName = "Get Time of Day (Hours)", Keywords = "time hour clock get tod current"))
     float GetCurrentTime() const;
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Time")
+    /** Jumps to the given time of day in hours. Values outside 0-24 are wrapped (25 = 1:00, -1 = 23:00). */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD",
+        meta = (DisplayName = "Set Time of Day (Hours)", Keywords = "time hour clock set tod current"))
     void SetCurrentTime(float NewTime);
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Time")
-    float CalculateCycleSpeed(float InTime);
+    /** Time speed (hours per second) at the given hour, using the current Idle/Moving speed blend. Returns 0 while paused. */
+    float CalculateCycleSpeed(float InTime) const;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|State Setting", meta = (TitleProperty = "State", NonInterp))
-    TArray<FTODTimePoint> TOD_State;
-
-    UFUNCTION(BlueprintPure, Category = "TOD|Time")
+    /** Returns the gameplay state at the given hour (pass Get Time of Day for the current state). */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD",
+        meta = (DisplayName = "Get Current TOD State", Keywords = "state day night dawn dusk sunrise sunset"))
     ETODState GetCurrentTODState(float InTime) const;
 
-    UFUNCTION(BlueprintPure, Category = "TOD|Time")
+    /** True if the gameplay state at the given hour is TargetState. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD", meta = (Keywords = "state day night dawn dusk sunrise sunset"))
     bool IsTimeInState(float InTime, ETODState TargetState) const;
 
-    // =========================================================================
-    // Properties: PIE console Control
-    // =========================================================================
-public:
-    UPROPERTY(BlueprintReadWrite, Category = "TOD|Time")
-    float TimeDirection = 1.0f; // 1: 정방향, -1: 역방향
-
-    UFUNCTION(BlueprintCallable, Category = "TOD|Time")
+    /** Reverses the direction in which time flows. */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD", meta = (Keywords = "reverse rewind backward forward direction time"))
     void ToggleTimeDirection() { TimeDirection *= -1.0f; }
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Time")
-    void ToggleTimePause() { bIsTimePaused = !bIsTimePaused; }
+    /** Toggles the user pause. Pauses caused by Target Cinematics are not affected. */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD", meta = (Keywords = "pause resume stop time"))
+    void ToggleTimePause() { bUserPaused = !bUserPaused; }
 
-protected:
-    UPROPERTY(BlueprintReadWrite, Category = "TOD|Speed", meta = (AllowPrivateAccess = "true", Tooltip = "Reference to the player character to track movement state."))
-    TObjectPtr<class ACharacter> PlayerRef;
+    /** Pauses or resumes time. Pauses caused by Target Cinematics are not affected. */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD", meta = (Keywords = "pause resume stop time"))
+    void SetTimePaused(bool bPaused) { bUserPaused = bPaused; }
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Speed", meta = (Tooltip = "Time multiplier when the player is moving.", ClampMin = "0.1", ClampMax = "50.0"))
-    float ActiveDaySpeed = 2.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Speed", meta = (Tooltip = "Time multiplier when the player is idle.", ClampMin = "0.0", ClampMax = "50.0"))
-    float IdleDaySpeed = 1.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Speed", meta = (Tooltip = "Interpolation speed. \nHigher values make the transition faster\nLower values make the transition smoother.", ClampMin = "0.01", UIMax = "10.0"))
-    float InterpSpeed = 2.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Speed", meta = (Tooltip = "Total duration of one full day cycle in minutes.", ClampMin = "0.1", ClampMax = "360.0", Units = "min"))
-    float DayCycleDuration = 20.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Speed", meta = (Tooltip = "Custom curve to modulate speed over the 24-hour cycle."))
-    FRuntimeFloatCurve CycleSpeedCurve;
+    /** Formats an hour value as HH:MM. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD", meta = (DisplayName = "Format Time (HH:MM)", Keywords = "time hour clock string text format display"))
+    FString GetFormattedTimeAsString(float InTime) const;
 
 private:
     float TargetSpeed = 0.0f;
     float CurrentSpeed = 1.0f;
 
-    // =========================================================================
-    // Properties: State
-    // =========================================================================
-public:
-    UPROPERTY()
-    float TransitionDuration = 1.0f;
-
-    UPROPERTY()
-    float StateBlendAlpha = 1.0f;
-
-    // =========================================================================
-    // Properties: Geography
-    // =========================================================================
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Geography",
-        meta = (ClampMin = "-90.0", ClampMax = "90.0", UIMin = "-60.0", UIMax = "60.0",
-            ToolTip = "Controls sunrise/sunset timing. Artistic setting, not physically accurate."))
-    float Latitude = 45.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Geography",
-        meta = (ClampMin = "-180.0", ClampMax = "180.0", UIMin = "-180.0", UIMax = "180.0",
-            ToolTip = "Shifts local solar time relative to the reference meridian (longitude degrees == hour-angle degrees, matching the real solar-time offset). Rotates when solar noon occurs without changing sunrise/sunset duration."))
-    float Longitude = 15.0f;
-
-    // 계절
-    UPROPERTY(BlueprintReadWrite, Category = "TOD|Geography",
-        meta = (ToolTip = "Sets the sun's declination (Spring/Fall = 0 deg, Summer = +23.45 deg, Winter = -23.45 deg), affecting sunrise/sunset times and sun altitude."))
-    ETODSeason Season = ETODSeason::Spring;
-
-    UPROPERTY(BlueprintReadOnly, Category = "TOD|Geography")
-    float CalculatedSunriseTime = 5.0f;
-
-    UPROPERTY(BlueprintReadOnly, Category = "TOD|Geography")
-    float CalculatedSunsetTime = 17.0f;
-
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TOD|Geography",
-        meta = (ToolTip = "Calculated sunrise time based on the current latitude setting."))
-    FString SunriseTime = TEXT("05 : 00");
-
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TOD|Geography",
-        meta = (ToolTip = "Calculated sunset time based on the current latitude setting."))
-    FString SunsetTime = TEXT("17 : 00");
-
-    FRotator MoonLocalRotationOffset = FRotator(0.0f, 180.0f, 0.0f);
-    float SunLatitudeTiltMultiplier = -1.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Geography", meta = (ClampMin = "-360.0", ClampMax = "360.0", UIMin = "-180.0", UIMax = "180.0", Tooltip = "태양/달이 떠오르는 방위각(Yaw)입니다. 0도일 때 기본 동쪽에서 떠오릅니다. 물리 계산과 무관한 아티스틱 값입니다."))
-    float SunAzimuthOffset = -90.0f;
-
-    UFUNCTION(BlueprintCallable, Category = "TOD|Geography")
-    void SetSunAzimuthOffset(float InAzimuthOffset);
-
-    // =========================================================================
-    // Properties: Sky Anchor (Active View Tracking)
-    // =========================================================================
-public:
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Sky Anchor",
-        meta = (ToolTip = "Centers the sun/moon rig on the active rendering view so the moon mesh stays aligned with the moon light direction (no parallax)."))
-    bool bSkyFollowsActiveView = true;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Sky Anchor",
-        meta = (EditCondition = "bSkyFollowsActiveView",
-            ToolTip = "Track the active level editor viewport camera outside of PIE. Only one viewport can be correct at a time."))
-    bool bFollowEditorViewport = true;
-
-    // 앵커가 실제로 이동했으면 true
-    UFUNCTION(BlueprintCallable, Category = "TOD|Sky Anchor")
-    bool UpdateSkyAnchorPosition();
-
-    // 게임: PlayerCameraManager(Camera Cut / MRQ 포함) / 에디터: 활성 뷰포트 클라이언트
-    UFUNCTION(BlueprintPure, Category = "TOD|Sky Anchor")
-    bool GetActiveViewLocation(FVector& OutViewLocation) const;
-
-    // -MoonLight Forward 와 (MoonMesh - ViewLocation) 사이 각도(deg). 0이면 정렬됨
-    UFUNCTION(BlueprintPure, Category = "TOD|Sky Anchor")
-    float GetMoonAlignmentErrorDeg() const;
-
-private:
-    void ResetSkyAnchorToActorOrigin();
-
-    // =========================================================================
-    // Properties: Moon
-    // =========================================================================
-public:
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Moon",
-        meta = (ClampMin = "0.0", UIMin = "0.0", ToolTip = "Reference mesh radius distance for Moon."))
-    float MoonDistance = 50000.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Moon",
-        meta = (ToolTip = "Auto-scale MoonDistance based on Moon Mesh bounding size."))
-    bool bAutoScaleMoonDistanceByMeshSize = true;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Moon",
-        meta = (EditCondition = "bAutoScaleMoonDistanceByMeshSize", ClampMin = "1.0",
-            ToolTip = "Reference mesh radius (uu) that MoonDistance corresponds to."))
-    float MoonMeshReferenceRadius = 100.0f;
-
-    UFUNCTION(BlueprintPure, Category = "TOD|Moon")
-    float GetCalculatedMoonScale(float InTime) const;
-
-    UFUNCTION(BlueprintCallable, Category = "TOD|Moon")
-    void UpdateMoonMeshTransform();
-
-private:
-    float GetScaledMoonDistance() const;
-
-    // =========================================================================
-    // Properties: Curves
-    // =========================================================================
-public:
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Instanced, Category = "TOD_Curves")
-    TObjectPtr<UTODCurveContainer> CurveData;
-
-    // =========================================================================
-    // Properties: Visual Overrides
-    // =========================================================================
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Texture")
-    bool bOverrideMoonSourceScale = true;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Texture",
-        meta = (ClampMin = "0.0", UIMin = "0.0", UIMax = "10.0"))
-    float OverriddenMoonSourceScale = 0.5f;
-
-    // =========================================================================
-    // Properties: PPV Compensation
-    // =========================================================================
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|PPV Compensation",
-        meta = (ToolTip = "Time-of-day exposure compensation. Added to the blended PPV's AutoExposureBias."))
-    FRuntimeFloatCurve PPV_ExposureCompensationCurve;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|PPV Compensation",
-        meta = (ToolTip = "Time-of-day brightness compensation. Applied as a multiplier to the blended PPV's BloomIntensity."))
-    FRuntimeFloatCurve PPV_BrightnessCompensationCurve;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|PPV Compensation",
-        meta = (ToolTip = "Time-of-day color temperature compensation (Kelvin). Added to the blended PPV's WhiteTemp."))
-    FRuntimeFloatCurve PPV_WhiteTempCompensationCurve;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|PPV Compensation",
-        meta = (ToolTip = "Time-of-day color grading compensation. Applied as an RGBA multiplier to the blended PPV's ColorSaturation."))
-    FRuntimeCurveLinearColor PPV_ColorGradingCompensationCurve;
-
-    // =========================================================================
-    // Properties: Preset
-    // =========================================================================
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Preset")
-    TObjectPtr<UTODPresetData> LoadPreset;
-
-    bool bApplyPresetCurveModesOnNextBake = false;
+    // Advances the Idle/Moving speed blend. Called once per Tick only.
+    void UpdateSpeedBlend(float DeltaSeconds);
 
     // =========================================================================
     // Runtime Cache
     // =========================================================================
 public:
     float LastEvaluatedTime = -1.0f;
+
+    // Set by a user edit in the Details panel; the next bake may then show editor notifications
+    // about the data (e.g. duplicate times). Bakes from construction, undo, preset load or the
+    // console only write to LogFluidTOD. Reset at the end of every bake. Not serialized.
+    bool bNotifyOnNextBake = false;
     float CachedMoonMeshRadius = -1.0f;
     FTODSunMoonSettings CachedSun;
     FTODMoonSettings CachedMoon;
     FTODSkyLightSettings CachedSky;
     FTODFogSettings CachedFog;
     FTODSkyAtmosphereSettings CachedAtmos;
-    
-    // Atmosphere State Tracking for MarkRenderStateDirty optimization
-    bool bCachedSunAtmosphere = true;
-    bool bCachedMoonAtmosphere = true;
+
+    /** Forces the next UpdateTOD to re-apply every value, even if the time did not change. Call after any data change. */
+    void InvalidateEvaluationCache();
 
     // =========================================================================
     // Properties: Debug
     // =========================================================================
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Debug",
-        meta = (ToolTip = "Enables on-screen debug information for the TOD system."))
+    /** Shows the current lighting values on screen during PIE (enable before pressing Play). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Debug",
+        meta = (DisplayName = "Show Debug Info (PIE)"))
     bool bEnableDebugPrint = false;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TOD|Debug",
-        meta = (EditCondition = "bEnableDebugPrint", ClampMin = "0.1", UIMin = "0.1",
-            ToolTip = "Interval in seconds between debug updates."))
+    /** Interval between debug updates. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid TOD|Debug",
+        meta = (EditCondition = "bEnableDebugPrint", ClampMin = "0.1", UIMin = "0.1", UIMax = "10.0", ForceUnits = "Seconds"))
     float DebugPrintInterval = 1.0f;
 
     // =========================================================================
     // Functions: System
     // =========================================================================
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|System")
+    /** Rebuilds the curves from the Time Slots. */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced")
     void BakeTODCurves();
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|System")
+    /** Applies the lighting for the given hour. */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced")
     void UpdateTOD(float CurrentTime);
 
     void GetTODSettingsAtTime(
@@ -417,28 +508,33 @@ public:
         FTODFogSettings& OutFog,
         FTODSkyAtmosphereSettings& OutSkyAtmosphere);
 
-    // getter for print debug info
-    UFUNCTION(BlueprintPure, Category = "TOD|Moon")
+    /** Moon Source Scale from the baked curves at the given hour. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced")
     float GetMoonSourceScaleAtTime(float InTime) const;
 
-    UFUNCTION(BlueprintPure, Category = "TOD|Moon")
+    /** Moon Glow Scale from the baked curves at the given hour. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced")
     float GetMoonGlowScaleAtTime(float InTime) const;
 
-    UFUNCTION(BlueprintPure, Category = "TOD|Moon")
+    /** Moon light intensity from the baked curves at the given hour. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced")
     float GetMoonIntensity(float InTime) const;
 
-    UFUNCTION(BlueprintPure, Category = "TOD|Sun")
+    /** Sun light intensity from the baked curves at the given hour. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced")
     float GetSunIntensity(float InTime) const;
 
-    UFUNCTION(BlueprintPure, Category = "TOD|Speed")
+    /** Current time speed scaled by 50 for display. InTime is ignored (the current time is used). Has no side effects. */
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced")
     float GetFinalSpeed(float InTime);
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Geography")
+    /** Rotates the sun/moon pivot for the given hour. */
     void UpdatePivotRotation(float InTime);
 
     void ApplyPPVBlending(float CurrentTime);
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|System")
+    /** Finds the tagged components (Sun, Moon, SkyDome, MoonMesh, MoonGlow, PivotOrbitTilt, PivotSunMoon, MeshPivot). */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced")
     void FindComponents();
 
     void SortTODDataArray();
@@ -447,44 +543,48 @@ public:
     // Functions: Geography
     // =========================================================================
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Geography")
+    /** Recalculates sunrise/sunset from Latitude, Longitude and Season. */
     void UpdateSunTimes();
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Geography")
+    /** Sun/moon pivot rotation for the given hour. */
     FQuat CalculatePivotRotation(float InTime) const;
 
     // =========================================================================
-    // Functions: Preset
+    // Functions: Preset (editor only; do nothing in packaged games)
     // =========================================================================
 
-    UFUNCTION(BlueprintCallable, CallInEditor, Category = "TOD|Preset")
+    /** Create a new preset asset from the current Time Slots (Post Process Volume references are not stored). */
+    UFUNCTION(BlueprintCallable, CallInEditor, Category = "Fluid TOD|Presets",
+        meta = (DisplayName = "Save As New Preset..."))
     void SaveNewPreset();
 
-    UFUNCTION(BlueprintCallable, CallInEditor, Category = "TOD|Preset")
+    /** Overwrite the preset assigned in 'Active Preset' with the current Time Slots. Press Ctrl+S afterwards to save it to disk. */
+    UFUNCTION(BlueprintCallable, CallInEditor, Category = "Fluid TOD|Presets",
+        meta = (DisplayName = "Save to Linked Preset"))
     void SaveCurrentPreset();
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Preset")
+    /** Opens a dialog to choose a preset, then applies it (replaces all Time Slots; Ctrl+Z to undo). */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Presets")
     void OpenPresetDialog();
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Preset")
+    /** Applies 'Active Preset' (replaces all Time Slots; Ctrl+Z to undo). */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Presets")
     void LoadSelectedPreset();
 
     // =========================================================================
     // Functions: Editor & Helper
     // =========================================================================
 
-    UFUNCTION(BlueprintCallable, Category = "TOD|Editor")
+    /** Redraws the level editor viewports (editor only). */
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced")
     void ForceViewportRedraw();
-
-    UFUNCTION(BlueprintPure, Category = "TOD|Helper")
-    FString GetFormattedTimeAsString(float InTime) const;
 
 protected:
     virtual void BeginPlay() override;
-    void EndPlay(const EEndPlayReason::Type EndPlayReason);
+    virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
     virtual void Tick(float DeltaSeconds) override;
 
-    // 에디터 뷰포트(LEVELTICK_ViewportsOnly)에서도 Tick 하여 앵커를 갱신한다.
+    // Tick in editor viewports too (LEVELTICK_ViewportsOnly) so the sky anchor follows the editor camera.
     virtual bool ShouldTickIfViewportsOnly() const override { return true; }
 
 private:
@@ -496,8 +596,12 @@ private:
     UFUNCTION()
     void PrintTODDebugInfo();
 
-    // StartTime이 0~24 범위를 벗어나면 순환(wrap)시켜 되돌린다.
+    // Wraps any hour value into [0, 24).
     static float WrapStartTime(float InTime);
+
+    // Logs (and in the editor, notifies) once per change which tagged components are missing.
+    void ReportMissingComponents();
+    FString LastReportedMissingComponents;
 
 private:
     bool bRebakeRequested = false;
@@ -512,12 +616,14 @@ protected:
     virtual void PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent) override;
     virtual void OnConstruction(const FTransform& Transform) override;
     virtual void PostEditMove(bool bFinished) override;
+    virtual void PostEditUndo() override;
 
 private:
     void OnExternalPropertyChanged(UObject* Object, FPropertyChangedEvent& PropertyChangedEvent);
     FDelegateHandle PropertyChangeDelegateHandle;
 
-    // 앵커 오프셋이 레벨에 직렬화되지 않도록 저장 직전/직후 보정
+    // Moves the sky anchor back to the actor origin before saving (and restores it after),
+    // so the view-follow offset is never serialized into the level.
     void OnPreSaveWorld(class UWorld* InWorld, FObjectPreSaveContext InContext);
     void OnPostSaveWorld(class UWorld* InWorld, FObjectPostSaveContext InContext);
     FDelegateHandle PreSaveWorldHandle;
@@ -525,7 +631,10 @@ private:
 
     bool bPendingPPVUpdate = false;
 
-    // TOD_DataArray의 Time 필드가 바뀌기 직전 상태를 캐시
+    // Snapshot of TOD_DataArray taken right before a Time Slot edit (used to revert invalid times).
     TArray<FTODMasterData> PreEditTOD_DataArray;
+
+    // True once the "actor is kept at the world origin" notice was shown for this actor.
+    bool bOriginSnapNotified = false;
 #endif
 };

@@ -6,7 +6,9 @@
 
 class ATODManager;
 
-class FLUID_TOD_API FTODEditor
+// Editor-side preset helpers for ATODManager. Every function is a no-op in packaged builds,
+// except LoadSelectedPreset which also works at runtime. Internal to this module (not exported).
+class FTODEditor
 {
 public:
     static void SaveNewPreset(ATODManager* Owner);
