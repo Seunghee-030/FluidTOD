@@ -23,7 +23,8 @@ First public release on Fab (Unreal Engine 5.8, Win64).
 - Without a 0:00 slot, the curves now interpolate across midnight between the last and the first slot.
 - Defaults: Speed Multiplier (Player Moving) 1.0 (was 2.0); default Gameplay States follow sunrise 5:00 / sunset 17:00;
   a new Time Slot starts as a copy of its neighbour.
-- Console commands renamed to `FluidTOD.*` and compiled out of Shipping builds.
+- Console commands renamed to `FluidTOD.*` and compiled out of Shipping builds. The short `Tod`, `Tod.Jump`,
+  `Tod.Pause`, `Tod.Reverse` and `Tod.Bake` aliases are kept throughout 1.x.
 - Log messages use the `LogFluidTOD` category.
 - Internal helper functions are no longer exposed to Blueprint; editor helper nodes moved to `Fluid TOD|Advanced`.
 
@@ -39,5 +40,3 @@ First public release on Fab (Unreal Engine 5.8, Win64).
 - Sun and moon lights no longer re-create their render state every frame.
 - The Control Panel tab is focused instead of duplicated, and a missing panel asset is reported.
 
-### Deprecated
-- `Tod`, `Tod.Jump`, `Tod.Pause`, `Tod.Reverse`, `Tod.Bake` console commands. Use `FluidTOD.*` instead.

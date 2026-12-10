@@ -47,6 +47,7 @@ struct FTODCinematicSetting
  * Base class of the Fluid TOD actor. It does nothing on its own:
  * place BP_Fluid_TOD_System, or a Blueprint child whose components carry the
  * Sun, Moon, SkyDome, MoonMesh, MoonGlow, PivotOrbitTilt, PivotSunMoon and MeshPivot tags.
+ * The actor always sits at the world origin; the sky follows the camera automatically, so you don't need to move it.
  */
 UCLASS(Abstract, BlueprintType, Blueprintable,
     meta = (DisplayName = "Fluid TOD Manager (Base)",
@@ -129,7 +130,7 @@ public:
         meta = (DisplayName = "Time Slots", DisplayPriority = "3", TitleProperty = "{Name} ({Time}h)"))
     TArray<FTODMasterData> TOD_DataArray;
 
-    /** Generated from Time Slots. You can drag existing keys; to add a key, add a Time Slot. */
+    /** Generated from Time Slots. You can drag existing keys up/down; to add a key, add a Time Slot. Keys at 0:00/24:00 without a 0:00 slot, and keys forced to 0 by Directional Light Mode, snap back. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Instanced, Category = "Fluid TOD|Time Slots",
         meta = (DisplayName = "Baked Curves (auto-generated)"))
     TObjectPtr<UTODCurveContainer> CurveData;
@@ -422,11 +423,11 @@ public:
     bool IsTimeInState(float InTime, ETODState TargetState) const;
 
     /** Reverses the direction in which time flows. */
-    UFUNCTION(BlueprintCallable, Category = "Fluid TOD")
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD", meta = (Keywords = "reverse rewind backward forward direction time"))
     void ToggleTimeDirection() { TimeDirection *= -1.0f; }
 
     /** Toggles the user pause. Pauses caused by Target Cinematics are not affected. */
-    UFUNCTION(BlueprintCallable, Category = "Fluid TOD")
+    UFUNCTION(BlueprintCallable, Category = "Fluid TOD", meta = (Keywords = "pause resume stop time"))
     void ToggleTimePause() { bUserPaused = !bUserPaused; }
 
     /** Pauses or resumes time. Pauses caused by Target Cinematics are not affected. */
@@ -434,7 +435,7 @@ public:
     void SetTimePaused(bool bPaused) { bUserPaused = bPaused; }
 
     /** Formats an hour value as HH:MM. */
-    UFUNCTION(BlueprintPure, Category = "Fluid TOD", meta = (DisplayName = "Format Time (HH:MM)"))
+    UFUNCTION(BlueprintPure, Category = "Fluid TOD", meta = (DisplayName = "Format Time (HH:MM)", Keywords = "time hour clock string text format display"))
     FString GetFormattedTimeAsString(float InTime) const;
 
 private:

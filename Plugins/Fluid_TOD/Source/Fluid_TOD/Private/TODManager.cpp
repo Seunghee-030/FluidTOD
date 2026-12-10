@@ -606,7 +606,7 @@ void ATODManager::ReportMissingComponents()
 	if (World->WorldType == EWorldType::Editor)
 	{
 		FNotificationInfo Info(FText::Format(
-			NSLOCTEXT("FluidTOD", "MissingComponentTags", "Fluid TOD: no component tagged {0} on {1}. Those parts of the sky will not update."),
+			NSLOCTEXT("FluidTOD", "MissingComponentTags", "Fluid TOD: no component tagged {0} on {1}. Those parts of the sky will not update. See Quick Start, section 10 (component tags)."),
 			FText::FromString(MissingList),
 			FText::FromString(GetActorNameOrLabel())));
 		Info.ExpireDuration = 8.0f;
@@ -1269,8 +1269,8 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 							}
 
 							FNotificationInfo Info(FText::FromString(TEXT(
-								"0 and 24 represent the same time and cannot coexist. "
-								"Input reverted because the opposite boundary already exists.")));
+								"0:00 and 24:00 are the same time, and another slot already uses it. "
+								"Time was reverted; choose a different hour.")));
 							UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Info.Text.Get().ToString());
 							Info.ExpireDuration = 4.0f;
 							FSlateNotificationManager::Get().AddNotification(Info);
@@ -1303,8 +1303,8 @@ void ATODManager::PostEditChangeChainProperty(FPropertyChangedChainEvent& Proper
 							}
 
 							FNotificationInfo Info(FText::FromString(TEXT(
-								"Another slot already uses this time. "
-								"Input reverted to avoid overwriting its data.")));
+								"Another Time Slot already uses this time. "
+								"Time was reverted; choose a different hour.")));
 							UE_LOG(LogFluidTOD, Warning, TEXT("%s"), *Info.Text.Get().ToString());
 							Info.ExpireDuration = 4.0f;
 							FSlateNotificationManager::Get().AddNotification(Info);

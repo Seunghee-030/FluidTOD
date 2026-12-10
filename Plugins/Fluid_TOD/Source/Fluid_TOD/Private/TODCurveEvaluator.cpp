@@ -834,7 +834,7 @@ void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 	if (DroppedNames.Num() > 0)
 	{
 		FNotificationInfo Info(FText::Format(
-			FText::FromString(TEXT("The following items were ignored due to duplicate times: {0}")),
+			FText::FromString(TEXT("Time Slots with a duplicate time were skipped: {0}. Give each slot a different Time.")),
 			FText::FromString(FString::Join(DroppedNames, TEXT(", ")))));
 		Info.ExpireDuration = 5.0f;
 		FSlateNotificationManager::Get().AddNotification(Info);
@@ -1426,7 +1426,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 	if (bStructureBroken)
 	{
 		FNotificationInfo Info(FText::FromString(TEXT(
-			"Cannot add or remove keys in the graph. Re-creating curves based on TOD_DataArray.")));
+			"Keys can't be added or removed in this graph. Add or remove a Time Slot instead (curves were rebuilt from the Time Slots).")));
 		Info.ExpireDuration = 4.0f;
 		FSlateNotificationManager::Get().AddNotification(Info);
 

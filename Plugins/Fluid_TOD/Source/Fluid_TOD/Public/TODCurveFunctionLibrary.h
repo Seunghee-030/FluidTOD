@@ -19,25 +19,25 @@ class FLUID_TOD_API UTODCurveFunctionLibrary : public UBlueprintFunctionLibrary
 public:
 
 	// Curve Control
-	UFUNCTION(BlueprintCallable, Category = "TOD|Curve")
+	UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced|Curves")
 	static void ClearRuntimeFloatCurve(UPARAM(ref) FRuntimeFloatCurve& InCurve);
 
-	UFUNCTION(BlueprintCallable, Category = "TOD|Curve")
+	UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced|Curves")
 	static void AddKeyToRuntimeFloatCurve(UPARAM(ref) FRuntimeFloatCurve& InCurve, float InTime, float InValue, ERichCurveInterpMode InterpMode = RCIM_Linear);
 
-	UFUNCTION(BlueprintCallable, Category = "TOD|Curve")
+	UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced|Curves")
 	static void ClearRuntimeColorCurve(UPARAM(ref) FRuntimeCurveLinearColor& InCurve);
 
-	UFUNCTION(BlueprintCallable, Category = "TOD|Curve")
+	UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced|Curves")
 	static void AddKeyToRuntimeColorCurve(UPARAM(ref) FRuntimeCurveLinearColor& InCurve, float InTime, FLinearColor InColor, ERichCurveInterpMode InterpMode = RCIM_Linear);
 
-	UFUNCTION(BlueprintPure, Category = "TOD|Curve")
+	UFUNCTION(BlueprintPure, Category = "Fluid TOD|Advanced|Curves")
 	static FLinearColor GetRuntimeColorCurveValue(const FRuntimeCurveLinearColor& InCurve, float InTime);
 
 	// Auto-Seal
-	UFUNCTION(BlueprintCallable, Category = "TOD|Curve")
+	UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced|Curves")
 	static void SealTODCurveFor24Hours(UPARAM(ref) FRuntimeFloatCurve& InCurve);
 
-	UFUNCTION(BlueprintCallable, Category = "TOD|Curve")
+	UFUNCTION(BlueprintCallable, Category = "Fluid TOD|Advanced|Curves")
 	static void SealColorCurveFor24Hours(UPARAM(ref) FRuntimeCurveLinearColor& InCurve);
 };

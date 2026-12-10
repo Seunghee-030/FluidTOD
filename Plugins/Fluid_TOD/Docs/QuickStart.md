@@ -104,12 +104,18 @@ Time Slots are in **Fluid TOD|Time Slots** > **Time Slots** [`TOD_DataArray`]. E
 **Tips**
 
 - **Add a slot at 0:00 (midnight).** It gives you direct control over the night look and makes the blend
-  across midnight predictable. All shipped presets include one.
+  across midnight predictable. Without one, the 0:00 value is calculated from the last and the first slot.
 - The order of slots in the array doesn't matter: they are sorted by time when the curves are built.
 - To change the look at a given hour, edit the slot's values. The viewport updates immediately.
 - The baked curves (**Baked Curves (auto-generated)** [`CurveData`] under **Fluid TOD|Time Slots**) are generated from the slots.
   You can drag existing keys in the curve editor and the change is written back to the matching slot,
   but you can't add new keys there. To add a key, add a Time Slot.
+  Some keys snap back when you drag them, by design: keys at 0:00 and 24:00 when there is no 0:00 slot
+  (they are calculated from the neighbouring slots; add a 0:00 slot to control them), keys whose time you
+  drag sideways (the hour comes from the slot's *Time (h)*), and keys forced to 0 by **Directional Light Mode**
+  (for example the sun intensity of a *Moon Only* slot; the slot keeps its own value).
+- **Intensity is in lux** for both the sun and the moon, so the slider covers sun values (up to 150000).
+  For the moon, type the value directly (typical moonlight: 0.1–10 lux).
 
 **Gameplay states.** **Fluid TOD|Gameplay States** [`TOD_State`] maps hours to named states
 (Day, Night, Dawn, Sunrise, Dusk, Sunset). Use them from Blueprint with **Get Current TOD State** and
@@ -182,6 +188,10 @@ A setting is blended only if it is enabled (its override checkbox is ticked) in 
 If only one volume enables it, the other volume uses the same value, so it holds steady.
 
 If only one slot has a volume, its settings are used as-is all day (the correction curves below still apply).
+
+**Tip: avoid pops.** Keep the settings in the middle column the same in every volume you assign
+(same exposure method, same LUT or none, same Lumen/reflection method). Use the left-column settings to change
+the look over the day. A different LUT or exposure method between two slots switches in one frame at the midpoint.
 
 **Post process correction curves.** Under **Fluid TOD|Post Process**, four curves adjust the blended result over
 the day: *Exposure Offset (EV)* (added to exposure bias), *Bloom Multiplier*, *White Temp Offset* (Kelvin, added)
@@ -261,8 +271,8 @@ They are not available in Shipping builds. They act on the Fluid TOD actor in th
 | `FluidTOD.Reverse` | `FluidTOD.Reverse` | Toggles whether time runs forward or backward. |
 | `FluidTOD.Bake` | `FluidTOD.Bake` | Rebuilds the curves from the Time Slots and refreshes the sky. Rarely needed. |
 
-The older `Tod`, `Tod.Jump`, `Tod.Pause`, `Tod.Reverse` and `Tod.Bake` commands still work in 1.0 but are
-deprecated and will be removed in a later version.
+The short aliases `Tod`, `Tod.Jump`, `Tod.Pause`, `Tod.Reverse` and `Tod.Bake` do the same as the commands above
+(for example `Tod 18`) and are kept throughout the 1.x versions.
 
 ---
 

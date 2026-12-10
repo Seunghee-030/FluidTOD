@@ -166,7 +166,7 @@ void FFluid_TODModule::OnLevelActorDeleted(AActor* Actor)
 // Console commands (development builds only)
 //   FluidTOD.SetTime <0-24>, FluidTOD.Jump <hours>, FluidTOD.Reverse,
 //   FluidTOD.Pause [0|1], FluidTOD.Bake
-// The legacy Tod.* names are kept as deprecated aliases.
+// The short Tod.* aliases are kept for the whole 1.x series (art team request).
 // =========================================================================
 #if !UE_BUILD_SHIPPING
 
@@ -305,30 +305,30 @@ static FAutoConsoleCommandWithWorld GFluidTODCmd_Rebake(
 	TEXT("Rebuilds the curves from the Time Slots and re-applies the current time."),
 	FConsoleCommandWithWorldDelegate::CreateStatic(&FluidTODConsole::Rebake));
 
-// Deprecated aliases (kept for existing workflows).
+// Short aliases (kept for the whole 1.x series).
 static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_Legacy_SetTime(
 	TEXT("Tod"),
-	TEXT("Deprecated alias of FluidTOD.SetTime. Example: Tod 18.5"),
+	TEXT("Short alias of FluidTOD.SetTime. Example: Tod 18.5"),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::SetTime));
 
 static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_Legacy_Jump(
 	TEXT("Tod.Jump"),
-	TEXT("Deprecated alias of FluidTOD.Jump."),
+	TEXT("Short alias of FluidTOD.Jump."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::Jump));
 
 static FAutoConsoleCommandWithWorld GFluidTODCmd_Legacy_Reverse(
 	TEXT("Tod.Reverse"),
-	TEXT("Deprecated alias of FluidTOD.Reverse."),
+	TEXT("Short alias of FluidTOD.Reverse."),
 	FConsoleCommandWithWorldDelegate::CreateStatic(&FluidTODConsole::Reverse));
 
 static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_Legacy_Pause(
 	TEXT("Tod.Pause"),
-	TEXT("Deprecated alias of FluidTOD.Pause."),
+	TEXT("Short alias of FluidTOD.Pause."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::Pause));
 
 static FAutoConsoleCommandWithWorld GFluidTODCmd_Legacy_Bake(
 	TEXT("Tod.Bake"),
-	TEXT("Deprecated alias of FluidTOD.Bake."),
+	TEXT("Short alias of FluidTOD.Bake."),
 	FConsoleCommandWithWorldDelegate::CreateStatic(&FluidTODConsole::Rebake));
 
 #endif // !UE_BUILD_SHIPPING
