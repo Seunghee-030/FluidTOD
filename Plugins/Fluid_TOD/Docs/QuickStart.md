@@ -260,9 +260,33 @@ They are not available in Shipping builds. They act on the Fluid TOD actor in th
 | `FluidTOD.Pause [0\|1]` | `FluidTOD.Pause 1` | `1` pauses, `0` resumes, no argument toggles. |
 | `FluidTOD.Reverse` | `FluidTOD.Reverse` | Toggles whether time runs forward or backward. |
 | `FluidTOD.Bake` | `FluidTOD.Bake` | Rebuilds the curves from the Time Slots and refreshes the sky. Rarely needed. |
+| `FluidTOD.HUD [0\|1]` | `FluidTOD.HUD` | Shows or hides the in-game HUD (see below). `1` shows, `0` hides, no argument toggles. |
 
 The older `Tod`, `Tod.Jump`, `Tod.Pause`, `Tod.Reverse` and `Tod.Bake` commands still work in 1.0 but are
 deprecated and will be removed in a later version.
+
+### In-game HUD
+
+Press **F7** while playing (PIE or a Development build) to open the Fluid TOD HUD in the top-right corner
+of the game viewport. Press F7 again, or **X** on the panel, to close it. The mouse cursor appears while the
+HUD is open; hold a mouse button in the viewport to look around as usual.
+
+| Part | What you can do |
+|---|---|
+| Clock and time bar | See the time, gameplay state, sunrise and sunset. Drag the bar to scrub (time is held while you drag). **Play/Pause**, **Reverse**, ±10 min, ±1 h, and jumps to **Sunrise**, **Noon**, **Sunset**, **Midnight**. |
+| Time Slots | Click a slot to pause on its hour, then tune its sun, moon, sky light, sky dome, fog and atmosphere values and light colors live. |
+| Sun & Moon Path | Season, Latitude, Longitude and Sunrise Direction. |
+| Speed | Day Length and the Idle/Moving speed multipliers. |
+| Presets | Apply any preset asset to the running actor. |
+| Live Values | The values applied right now (sun/moon lux, sky light, fog, exposure compensation, white temperature, moon alignment). |
+| Keep Changes (editor) | Changes made while playing are lost when play stops. **Keep Changes in Level** copies Time Slot values, sun path, speed and the applied preset to the actor in the level (Ctrl+Z works, the level's Post Process Volume links are kept). **Use Current Time as Start Time** sets the level's Start Time to the clock. Save the level afterwards. |
+
+**Compact** shrinks the panel to the clock and time bar, so it stays out of the way while you look at the scene.
+
+Settings are in **Project Settings > Plugins > Fluid TOD**: the toggle key and modifiers, open on start,
+show the mouse cursor, and whether the toggle key works in Shipping builds (off by default). From Blueprint,
+use **Get World Subsystem (TOD Runtime HUD Subsystem)** with **Show / Hide / Toggle Fluid TOD HUD**.
+In packaged builds the Presets list only shows presets that were cooked.
 
 ---
 
