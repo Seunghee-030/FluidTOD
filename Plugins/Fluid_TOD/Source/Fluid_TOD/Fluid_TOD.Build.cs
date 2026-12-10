@@ -7,66 +7,43 @@ public class Fluid_TOD : ModuleRules
 	public Fluid_TOD(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
-		
-		PublicIncludePaths.AddRange(
-			new string[] {
-				// ... add public include paths required here ...
-			}
-			);
-				
-		
-		PrivateIncludePaths.AddRange(
-			new string[] {
-				// ... add other private include paths required here ...
-			}
-			);
-			
-		
+
+		// Public headers only include Core/CoreUObject/Engine types
+		// (level sequence types are forward-declared).
 		PublicDependencyModuleNames.AddRange(
 			new string[]
 			{
 				"Core",
-				"LevelSequence",
-				"MovieScene"
-				// ... add other public dependencies that you statically link with here ...
+				"CoreUObject",
+				"Engine"
 			}
-			);
-			
-		
+		);
+
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
 			{
-				"CoreUObject",
-				"Engine",
-				"Slate",
-				"SlateCore",
-        			"InputCore",
-				"LevelSequence", 
+				"LevelSequence",
 				"MovieScene"
-				// ... add private dependencies that you statically link with here ...	
 			}
-			);
-		
+		);
+
 		if (Target.bBuildEditor)
 		{
-    			PrivateDependencyModuleNames.AddRange(
-        			new string[]
-        			{
-            				"UnrealEd",
+			PrivateDependencyModuleNames.AddRange(
+				new string[]
+				{
+					"UnrealEd",
+					"Slate",
+					"SlateCore",
 					"AssetTools",
-				        "ContentBrowser",
+					"AssetRegistry",
+					"ContentBrowser",
 					"ToolMenus",
 					"UMG",
-    					"UMGEditor",
+					"UMGEditor",
 					"Blutility"
-        			}
-    			);
-		}
-		DynamicallyLoadedModuleNames.AddRange(
-			new string[]
-			{
-				// ... add any modules that your module loads dynamically here ...
-			}
+				}
 			);
+		}
 	}
 }

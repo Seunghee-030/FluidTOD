@@ -2,237 +2,337 @@
 
 #include "Fluid_TOD.h"
 #include "EngineUtils.h"
+#include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/CoreDelegates.h"
 #include "TODManager.h"
-#include "Components/DirectionalLightComponent.h"
-#include "Components/SkyLightComponent.h"
-#include "Components/ExponentialHeightFogComponent.h"
-#include "Components/SkyAtmosphereComponent.h"
 
 #if WITH_EDITOR
 #include "Editor.h"
 #include "ToolMenus.h"
 #include "EditorUtilitySubsystem.h"
 #include "EditorUtilityWidgetBlueprint.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "Widgets/Notifications/SNotificationList.h"
 #endif
+
+DEFINE_LOG_CATEGORY(LogFluidTOD);
 
 #define LOCTEXT_NAMESPACE "FFluid_TODModule"
 
 void FFluid_TODModule::StartupModule()
 {
-    // This code will execute after your module is loaded into memory; the exact timing is specified in the .uplugin file per-module
-
 #if WITH_EDITOR
-    UToolMenus::RegisterStartupCallback(
-        FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FFluid_TODModule::RegisterMenus));
+	UToolMenus::RegisterStartupCallback(
+		FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FFluid_TODModule::RegisterMenus));
 
-    if (GEngine)
-    {
-        LevelActorDeletedHandle = GEngine->OnLevelActorDeleted().AddRaw(this, &FFluid_TODModule::OnLevelActorDeleted);
-    }
+	// A Default-phase runtime module is loaded before GEngine is created, so bind engine hooks
+	// after engine init. If the engine already exists (late load / Live Coding), bind right away.
+	if (GEngine)
+	{
+		OnPostEngineInit();
+	}
+	else
+	{
+		PostEngineInitHandle = FCoreDelegates::OnPostEngineInit.AddRaw(this, &FFluid_TODModule::OnPostEngineInit);
+	}
 #endif
 }
 
 void FFluid_TODModule::ShutdownModule()
 {
-    // This function may be called during shutdown to clean up your module.  For modules that support dynamic reloading,
-    // we call this function before unloading the module.
-
 #if WITH_EDITOR
-    UToolMenus::UnRegisterStartupCallback(this);
-    UToolMenus::UnregisterOwner(this);
+	UToolMenus::UnRegisterStartupCallback(this);
+	UToolMenus::UnregisterOwner(this);
 
-    if (GEngine)
-    {
-        GEngine->OnLevelActorDeleted().Remove(LevelActorDeletedHandle);
-    }
+	if (PostEngineInitHandle.IsValid())
+	{
+		FCoreDelegates::OnPostEngineInit.Remove(PostEngineInitHandle);
+		PostEngineInitHandle.Reset();
+	}
+
+	if (GEngine && LevelActorDeletedHandle.IsValid())
+	{
+		GEngine->OnLevelActorDeleted().Remove(LevelActorDeletedHandle);
+	}
+	LevelActorDeletedHandle.Reset();
 #endif
 }
 
 #if WITH_EDITOR
 
+void FFluid_TODModule::OnPostEngineInit()
+{
+	if (GEngine && !LevelActorDeletedHandle.IsValid())
+	{
+		LevelActorDeletedHandle = GEngine->OnLevelActorDeleted().AddRaw(this, &FFluid_TODModule::OnLevelActorDeleted);
+	}
+}
+
 void FFluid_TODModule::RegisterMenus()
 {
-    FToolMenuOwnerScoped OwnerScoped(this);
+	FToolMenuOwnerScoped OwnerScoped(this);
 
-    UToolMenu* WindowMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
-    FToolMenuSection& Section = WindowMenu->FindOrAddSection("FluidTOD");
+	UToolMenu* WindowMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
+	FToolMenuSection& Section = WindowMenu->FindOrAddSection("FluidTOD");
 
-    Section.AddSubMenu(
-        "FluidTODSubMenu",
-        LOCTEXT("FluidTODSubMenuLabel", "Fluid TOD"),
-        LOCTEXT("FluidTODSubMenuTooltip", "Fluid TOD plugin tools"),
-        FNewToolMenuDelegate::CreateRaw(this, &FFluid_TODModule::PopulateFluidTODSubMenu)
-    );
+	Section.AddSubMenu(
+		"FluidTODSubMenu",
+		LOCTEXT("FluidTODSubMenuLabel", "Fluid TOD"),
+		LOCTEXT("FluidTODSubMenuTooltip", "Fluid TOD plugin tools"),
+		FNewToolMenuDelegate::CreateRaw(this, &FFluid_TODModule::PopulateFluidTODSubMenu)
+	);
 }
 
 void FFluid_TODModule::PopulateFluidTODSubMenu(UToolMenu* Menu)
 {
-    FToolMenuSection& Section = Menu->FindOrAddSection("FluidTODTools");
+	FToolMenuSection& Section = Menu->FindOrAddSection("FluidTODTools");
 
-    Section.AddMenuEntry(
-        "OpenFluidTODEUW",
-        LOCTEXT("OpenFluidTODEUW", "Fluid TOD Control Panel"),
-        LOCTEXT("OpenFluidTODEUWTooltip", "Opens the Fluid TOD editor utility widget."),
-        FSlateIcon(),
-        FUIAction(FExecuteAction::CreateRaw(this, &FFluid_TODModule::OpenFluidTODEUW))
-    );
+	Section.AddMenuEntry(
+		"OpenFluidTODEUW",
+		LOCTEXT("OpenFluidTODEUW", "Control Panel"),
+		LOCTEXT("OpenFluidTODEUWTooltip", "Open the Fluid TOD Control Panel to preview time and manage presets."),
+		FSlateIcon(),
+		FUIAction(FExecuteAction::CreateRaw(this, &FFluid_TODModule::OpenFluidTODEUW))
+	);
 }
 
 void FFluid_TODModule::OpenFluidTODEUW()
 {
-    static const TCHAR* EUWAssetPath = TEXT("/Fluid_TOD/TOD/Widget/EUW_FluidTOD_Panel.EUW_FluidTOD_Panel");
+	static const TCHAR* EUWAssetPath = TEXT("/Fluid_TOD/TOD/Widget/EUW_FluidTOD_Panel.EUW_FluidTOD_Panel");
 
+	if (!GEditor) return;
 
-    if (!GEditor) return;
+	UEditorUtilitySubsystem* EditorUtilitySubsystem = GEditor->GetEditorSubsystem<UEditorUtilitySubsystem>();
+	if (!EditorUtilitySubsystem) return;
 
-    UEditorUtilitySubsystem* EditorUtilitySubsystem = GEditor->GetEditorSubsystem<UEditorUtilitySubsystem>();
-    if (!EditorUtilitySubsystem) return;
+	// Already open: bring the existing tab to front instead of spawning a duplicate.
+	if (!SpawnedTabID.IsNone() && EditorUtilitySubsystem->DoesTabExist(SpawnedTabID))
+	{
+		// Invokes the registered tab through the Level Editor tab manager (TryInvokeTab), which focuses it.
+		EditorUtilitySubsystem->SpawnRegisteredTabByID(SpawnedTabID);
+		return;
+	}
 
-    // 이미 열려있으면 재사용 (중복 스폰 방지)
-    if (!SpawnedTabID.IsNone() && EditorUtilitySubsystem->DoesTabExist(SpawnedTabID))
-    {
-        return;
-    }
+	UEditorUtilityWidgetBlueprint* EUWBlueprint = LoadObject<UEditorUtilityWidgetBlueprint>(nullptr, EUWAssetPath);
+	if (!EUWBlueprint)
+	{
+		UE_LOG(LogFluidTOD, Error, TEXT("Control Panel asset not found at path: %s. Reinstall the plugin."), EUWAssetPath);
 
-    UEditorUtilityWidgetBlueprint* EUWBlueprint = LoadObject<UEditorUtilityWidgetBlueprint>(nullptr, EUWAssetPath);
-    if (!EUWBlueprint)
-    {
-        UE_LOG(LogTemp, Warning, TEXT("[Fluid_TOD] EUW asset not found at path: %s"), EUWAssetPath);
-        return;
-    }
+		FNotificationInfo Info(LOCTEXT("EUWMissing", "Fluid TOD Control Panel asset is missing. Reinstall the plugin."));
+		Info.ExpireDuration = 6.0f;
+		TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info);
+		if (Item.IsValid())
+		{
+			Item->SetCompletionState(SNotificationItem::CS_Fail);
+		}
+		return;
+	}
 
-    EditorUtilitySubsystem->SpawnAndRegisterTabAndGetID(EUWBlueprint, SpawnedTabID);
+	EditorUtilitySubsystem->SpawnAndRegisterTabAndGetID(EUWBlueprint, SpawnedTabID);
 }
 
 void FFluid_TODModule::OnLevelActorDeleted(AActor* Actor)
 {
-    if (!Actor || !Actor->IsA<ATODManager>()) return;
-    if (SpawnedTabID.IsNone()) return;
+	if (!Actor || !Actor->IsA<ATODManager>()) return;
+	if (SpawnedTabID.IsNone()) return;
 
-    UWorld* World = Actor->GetWorld();
-    if (!World) return;
+	UWorld* World = Actor->GetWorld();
+	if (!World) return;
 
-    for (TActorIterator<ATODManager> It(World); It; ++It)
-    {
-        if (*It != Actor)
-        {
-            return;
-        }
-    }
+	for (TActorIterator<ATODManager> It(World); It; ++It)
+	{
+		if (*It != Actor)
+		{
+			return;
+		}
+	}
 
-    if (!GEditor) return;
+	if (!GEditor) return;
 
-    UEditorUtilitySubsystem* EditorUtilitySubsystem = GEditor->GetEditorSubsystem<UEditorUtilitySubsystem>();
-    if (EditorUtilitySubsystem && EditorUtilitySubsystem->DoesTabExist(SpawnedTabID))
-    {
-        EditorUtilitySubsystem->CloseTabByID(SpawnedTabID);
-    }
+	UEditorUtilitySubsystem* EditorUtilitySubsystem = GEditor->GetEditorSubsystem<UEditorUtilitySubsystem>();
+	if (EditorUtilitySubsystem && EditorUtilitySubsystem->DoesTabExist(SpawnedTabID))
+	{
+		EditorUtilitySubsystem->CloseTabByID(SpawnedTabID);
+	}
 
-    SpawnedTabID = NAME_None;
+	SpawnedTabID = NAME_None;
 }
 
 #endif // WITH_EDITOR
 
-// 콘솔 명령어: TOD 시간 즉시 변경
-static FAutoConsoleCommandWithWorldAndArgs CVar_TOD_SetTime(
-    TEXT("Tod"),
-    TEXT("Tod time (0–24/Immediately sets the current time in the TOD manager. Example: Tod 12)"),
-    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
-        [](const TArray<FString>& Args, UWorld* World)
-        {
-            if (!World || Args.Num() == 0) return;
-            const float NewTime = FCString::Atof(*Args[0]);
+// =========================================================================
+// Console commands (development builds only)
+//   FluidTOD.SetTime <0-24>, FluidTOD.Jump <hours>, FluidTOD.Reverse,
+//   FluidTOD.Pause [0|1], FluidTOD.Bake
+// The legacy Tod.* names are kept as deprecated aliases.
+// =========================================================================
+#if !UE_BUILD_SHIPPING
 
-            for (TActorIterator<ATODManager> It(World); It; ++It)
-            {
-                It->SetCurrentTime(NewTime);
-                break; // 씬에 매니저가 하나
-            }
-        })
-);
+namespace FluidTODConsole
+{
+	// Commands control the first Fluid TOD actor found in the world.
+	static ATODManager* FindManager(UWorld* World)
+	{
+		if (!World)
+		{
+			return nullptr;
+		}
 
-// 콘솔 명령어: TOD 시간 상대 이동 (+3시간)
-static FAutoConsoleCommandWithWorldAndArgs CVar_TOD_Jump(
-    TEXT("Tod.Jump"),
-    TEXT("Usage: Tod.Jump 3 (relative movement from the current time, negative values are allowed)"),
-    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
-        [](const TArray<FString>& Args, UWorld* World)
-        {
-            if (!World || Args.Num() == 0) return;
-            const float Delta = FCString::Atof(*Args[0]);
-            for (TActorIterator<ATODManager> It(World); It; ++It)
-            {
-                It->SetCurrentTime(It->GetCurrentTime() + Delta); // Fmod 처리는 SetCurrentTime 내부에 없으므로 필요시 wrap 추가
-                break;
-            }
-        })
-);
+		TActorIterator<ATODManager> It(World);
+		if (It)
+		{
+			return *It;
+		}
 
-// 콘솔 명령어: TOD 시간 흐름 방향 전환
-static FAutoConsoleCommandWithWorld CVar_TOD_ToggleReverse(
-    TEXT("Tod.Reverse"),
-    TEXT("Tod.Reverse (Toggles the time direction in the TOD manager.)"),
-    FConsoleCommandWithWorldDelegate::CreateLambda(
-        [](UWorld* World)
-        {
-            if (!World) return;
+		UE_LOG(LogFluidTOD, Warning, TEXT("No Fluid TOD actor in this world."));
+		return nullptr;
+	}
 
-            for (TActorIterator<ATODManager> It(World); It; ++It)
-            {
-                It->ToggleTimeDirection();
-                break;
-            }
-        })
-);
+	static bool ParseHours(const TArray<FString>& Args, float& OutValue)
+	{
+		if (Args.Num() == 0 || !Args[0].IsNumeric())
+		{
+			return false;
+		}
 
-// 콘솔 명령어: TOD 시간 일시정지/재개
-static FAutoConsoleCommandWithWorldAndArgs CVar_TOD_TogglePause(
-    TEXT("Tod.Pause"),
-    TEXT("Tod.Pause [0|1] (If there’s no person, toggle; 1= pause, 0= play)"),
-    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
-        [](const TArray<FString>& Args, UWorld* World)
-        {
-            if (!World) return;
-            ATODManager* Manager = nullptr;
-            for (TActorIterator<ATODManager> It(World); It; ++It)
-            {
-                Manager = *It;
-                break;
-            }
-            if (!Manager) return;
+		OutValue = FCString::Atof(*Args[0]);
+		return true;
+	}
 
-            if (Args.Num() == 0) { Manager->ToggleTimePause(); }
-            else
-            {
-                const bool bWantPause = FCString::Atoi(*Args[0]) != 0;
-                if (Manager->IsTimePaused() != bWantPause)
-                {
-                    Manager->ToggleTimePause();
-                }
-            }
+	static void SetTime(const TArray<FString>& Args, UWorld* World)
+	{
+		float NewTime = 0.0f;
+		if (!ParseHours(Args, NewTime))
+		{
+			UE_LOG(LogFluidTOD, Display, TEXT("Usage: FluidTOD.SetTime 18.5  (hours, 0-24)"));
+			return;
+		}
 
-            UE_LOG(LogTemp, Log, TEXT("[TOD] TimePaused = %s"),
-                Manager->IsTimePaused() ? TEXT("true") : TEXT("false"));
-        })
-);
+		if (ATODManager* Manager = FindManager(World))
+		{
+			Manager->SetCurrentTime(NewTime);
+			UE_LOG(LogFluidTOD, Display, TEXT("Time set to %s"), *Manager->GetFormattedTimeAsString(Manager->GetCurrentTime()));
+		}
+	}
 
-// 콘솔 명령어: TOD 곡선 재베이크
-static FAutoConsoleCommandWithWorld CVar_TOD_Bake(
-    TEXT("Tod.Bake"),
-    TEXT("Tod.Bake (Forces TOD curve rebake.)"),    
-    FConsoleCommandWithWorldDelegate::CreateLambda(
-        [](UWorld* World)
-        {
-            if (!World) return;
-            for (TActorIterator<ATODManager> It(World); It; ++It)
-            {
-                It->BakeTODCurves();
-                It->UpdateTOD(It->GetCurrentTime());
-                break;
-            }
-        })
-);
+	static void Jump(const TArray<FString>& Args, UWorld* World)
+	{
+		float Delta = 0.0f;
+		if (!ParseHours(Args, Delta))
+		{
+			UE_LOG(LogFluidTOD, Display, TEXT("Usage: FluidTOD.Jump 3  (hours relative to the current time, negative values allowed)"));
+			return;
+		}
+
+		if (ATODManager* Manager = FindManager(World))
+		{
+			// SetCurrentTime wraps the result into 0-24.
+			Manager->SetCurrentTime(Manager->GetCurrentTime() + Delta);
+			UE_LOG(LogFluidTOD, Display, TEXT("Time set to %s"), *Manager->GetFormattedTimeAsString(Manager->GetCurrentTime()));
+		}
+	}
+
+	static void Reverse(UWorld* World)
+	{
+		if (ATODManager* Manager = FindManager(World))
+		{
+			Manager->ToggleTimeDirection();
+			UE_LOG(LogFluidTOD, Display, TEXT("Time direction = %s"),
+				Manager->TimeDirection >= 0.0f ? TEXT("forward") : TEXT("reverse"));
+		}
+	}
+
+	static void Pause(const TArray<FString>& Args, UWorld* World)
+	{
+		ATODManager* Manager = FindManager(World);
+		if (!Manager)
+		{
+			return;
+		}
+
+		if (Args.Num() == 0)
+		{
+			Manager->ToggleTimePause();
+		}
+		else if (Args[0].IsNumeric())
+		{
+			Manager->SetTimePaused(FCString::Atoi(*Args[0]) != 0);
+		}
+		else
+		{
+			UE_LOG(LogFluidTOD, Display, TEXT("Usage: FluidTOD.Pause [0|1]  (no argument = toggle, 1 = pause, 0 = resume)"));
+			return;
+		}
+
+		UE_LOG(LogFluidTOD, Display, TEXT("Time paused = %s"), Manager->IsTimePaused() ? TEXT("true") : TEXT("false"));
+	}
+
+	static void Rebake(UWorld* World)
+	{
+		if (ATODManager* Manager = FindManager(World))
+		{
+			Manager->BakeTODCurves();
+			Manager->UpdateTOD(Manager->GetCurrentTime());
+			UE_LOG(LogFluidTOD, Display, TEXT("Curves rebaked."));
+		}
+	}
+}
+
+static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_SetTime(
+	TEXT("FluidTOD.SetTime"),
+	TEXT("Sets the current time of day in hours (0-24). Example: FluidTOD.SetTime 18.5"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::SetTime));
+
+static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_Jump(
+	TEXT("FluidTOD.Jump"),
+	TEXT("Moves the time of day by the given hours (negative allowed, wraps at 24). Example: FluidTOD.Jump 3"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::Jump));
+
+static FAutoConsoleCommandWithWorld GFluidTODCmd_Reverse(
+	TEXT("FluidTOD.Reverse"),
+	TEXT("Toggles the direction in which time flows."),
+	FConsoleCommandWithWorldDelegate::CreateStatic(&FluidTODConsole::Reverse));
+
+static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_Pause(
+	TEXT("FluidTOD.Pause"),
+	TEXT("Pauses or resumes time. No argument = toggle, 1 = pause, 0 = resume. Example: FluidTOD.Pause 1"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::Pause));
+
+static FAutoConsoleCommandWithWorld GFluidTODCmd_Rebake(
+	TEXT("FluidTOD.Bake"),
+	TEXT("Rebuilds the curves from the Time Slots and re-applies the current time."),
+	FConsoleCommandWithWorldDelegate::CreateStatic(&FluidTODConsole::Rebake));
+
+// Deprecated aliases (kept for existing workflows).
+static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_Legacy_SetTime(
+	TEXT("Tod"),
+	TEXT("Deprecated alias of FluidTOD.SetTime. Example: Tod 18.5"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::SetTime));
+
+static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_Legacy_Jump(
+	TEXT("Tod.Jump"),
+	TEXT("Deprecated alias of FluidTOD.Jump."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::Jump));
+
+static FAutoConsoleCommandWithWorld GFluidTODCmd_Legacy_Reverse(
+	TEXT("Tod.Reverse"),
+	TEXT("Deprecated alias of FluidTOD.Reverse."),
+	FConsoleCommandWithWorldDelegate::CreateStatic(&FluidTODConsole::Reverse));
+
+static FAutoConsoleCommandWithWorldAndArgs GFluidTODCmd_Legacy_Pause(
+	TEXT("Tod.Pause"),
+	TEXT("Deprecated alias of FluidTOD.Pause."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&FluidTODConsole::Pause));
+
+static FAutoConsoleCommandWithWorld GFluidTODCmd_Legacy_Bake(
+	TEXT("Tod.Bake"),
+	TEXT("Deprecated alias of FluidTOD.Bake."),
+	FConsoleCommandWithWorldDelegate::CreateStatic(&FluidTODConsole::Rebake));
+
+#endif // !UE_BUILD_SHIPPING
 
 #undef LOCTEXT_NAMESPACE
-	
+
 IMPLEMENT_MODULE(FFluid_TODModule, Fluid_TOD)

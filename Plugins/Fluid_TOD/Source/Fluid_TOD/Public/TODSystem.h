@@ -7,9 +7,10 @@
 
 class ATODManager;
 
-// 실제로 컴포넌트에 마지막으로 적용된 값의 캐시.
-// 매 틱 SetXXX(-> MarkRenderStateDirty)를 무조건 호출하는 대신,
-// 육안으로 구분 불가능한 변화는 걸러내 렌더 스테이트/프록시 재생성 빈도를 줄이기 위함.
+// Cache of the values last pushed to each component.
+// Instead of calling SetXXX (-> MarkRenderStateDirty) unconditionally every tick,
+// changes that are not visually noticeable are filtered out to reduce render
+// state / scene proxy re-creation.
 struct FTODAppliedLightingState
 {
     bool bSunInitialized = false;
@@ -24,8 +25,9 @@ struct FTODAppliedLightingState
     FTODFogSettings Fog;
     FTODSkyAtmosphereSettings SkyAtmosphere;
 
-    // 컴포넌트가 재탐색되었거나(교체 가능성) 컷신 오버라이드가 막 끝난 경우처럼
-    // 실제 컴포넌트 값이 캐시와 무관하게 바뀌었을 수 있을 때 전체 강제 재적용을 위해 호출
+    // Forces a full re-apply on the next update. Call whenever the actual component
+    // values may have changed independently of this cache (components re-found,
+    // cinematic override just ended, undo, preset load, ...).
     void ResetAll()
     {
         bSunInitialized = false;
@@ -43,7 +45,10 @@ public:
 
     void UpdateTOD(ATODManager* Owner, float CurrentTime);
 
-    void UpdateState(ATODManager* Owner, float CurrentTime);
+    // Drops the evaluation cache (last evaluated time) and the applied-state cache so the
+    // next UpdateTOD re-evaluates every curve and re-applies every component value, even if
+    // the time did not change. Call after any rebake, preset load, graph sync or undo.
+    void InvalidateEvaluationCache();
 
     void UpdateSunTimes(ATODManager* Owner);
 
@@ -58,6 +63,15 @@ public:
 private:
     FTODAppliedLightingState AppliedState;
 
-    // 직전 틱에 컷신으로 시각 오버라이드 중이었는지 (오버라이드 종료 시점에 캐시 리셋용)
+    // True if the previous tick was visually overridden by a cinematic (used to reset caches when it ends).
     bool bWasVisuallyOverridden = false;
+
+    // Set by InvalidateEvaluationCache(); forces a curve re-evaluation on the next UpdateTOD.
+    bool bEvaluationCacheDirty = true;
+
+    // Bitmask of the required components that were found by the last FindComponents().
+    // UpdateTOD only re-runs FindComponents when one of these became invalid, not every
+    // frame for components the user intentionally removed.
+    uint32 FoundComponentMask = 0;
+    bool bComponentsSearched = false;
 };

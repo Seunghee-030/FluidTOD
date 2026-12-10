@@ -33,6 +33,72 @@ namespace
 	constexpr float EpsAngleDeg = 0.001f;       // Source Angle / Soft Angle
 	constexpr float EpsUnitScale = 0.0001f;     // 0~1 근방 배율/보정값 (density, falloff, indirect 등)
 	constexpr float EpsColor = 0.0008f;         // 색상 채널당
+
+	// Tolerance (in hours) used to decide whether the curves must be re-evaluated for a new time.
+	// KINDA_SMALL_NUMBER hours = 0.36 s of game time, so no visible stepping even on slow days.
+	constexpr float EvalTimeTolerance = KINDA_SMALL_NUMBER;
+
+	enum ETODRequiredComponent : uint32
+	{
+		TODComp_Sun = 1u << 0,
+		TODComp_Moon = 1u << 1,
+		TODComp_SkyLight = 1u << 2,
+		TODComp_Fog = 1u << 3,
+		TODComp_Atmosphere = 1u << 4,
+		TODComp_SkyDome = 1u << 5,
+		TODComp_MoonMesh = 1u << 6,
+		TODComp_PivotSunMoon = 1u << 7,
+	};
+
+	uint32 ComputeComponentMask(const ATODManager* Owner)
+	{
+		uint32 Mask = 0;
+		if (IsValid(Owner->SunLightComponent)) Mask |= TODComp_Sun;
+		if (IsValid(Owner->MoonLightComponent)) Mask |= TODComp_Moon;
+		if (IsValid(Owner->SkyLightComponent)) Mask |= TODComp_SkyLight;
+		if (IsValid(Owner->FogComponent)) Mask |= TODComp_Fog;
+		if (IsValid(Owner->SkyAtmosphereComponent)) Mask |= TODComp_Atmosphere;
+		if (IsValid(Owner->SkyDomeMesh)) Mask |= TODComp_SkyDome;
+		if (IsValid(Owner->MoonMesh)) Mask |= TODComp_MoonMesh;
+		if (IsValid(Owner->PivotSunMoonComponent)) Mask |= TODComp_PivotSunMoon;
+		return Mask;
+	}
+
+	// Pushes Sun/Moon directional light values, skipping setters whose value did not change
+	// noticeably. SetLightSourceAngle/SoftAngle/IndirectLightingIntensity re-create the light
+	// proxy (MarkRenderStateDirty) on every change, so filtering them matters.
+	void ApplyDirectionalLight(UDirectionalLightComponent* Light, const FTODSunMoonSettings& Target, FTODSunMoonSettings& Cache, bool& bInitialized)
+	{
+		const bool bForce = !bInitialized;
+
+		if (bForce || HasChangedNoticeably(Target.Intensity, Cache.Intensity, EpsIntensityLarge))
+		{
+			Light->SetIntensity(Target.Intensity);
+			Cache.Intensity = Target.Intensity;
+		}
+		if (bForce || HasChangedNoticeably(Target.Light_Color, Cache.Light_Color, EpsColor))
+		{
+			Light->SetLightColor(Target.Light_Color);
+			Cache.Light_Color = Target.Light_Color;
+		}
+		if (bForce || HasChangedNoticeably(Target.Source_Angle, Cache.Source_Angle, EpsAngleDeg))
+		{
+			Light->SetLightSourceAngle(Target.Source_Angle);
+			Cache.Source_Angle = Target.Source_Angle;
+		}
+		if (bForce || HasChangedNoticeably(Target.Source_Soft_Angle, Cache.Source_Soft_Angle, EpsAngleDeg))
+		{
+			Light->SetLightSourceSoftAngle(Target.Source_Soft_Angle);
+			Cache.Source_Soft_Angle = Target.Source_Soft_Angle;
+		}
+		if (bForce || HasChangedNoticeably(Target.Indirect_Light_Intensity, Cache.Indirect_Light_Intensity, EpsUnitScale))
+		{
+			Light->SetIndirectLightingIntensity(Target.Indirect_Light_Intensity);
+			Cache.Indirect_Light_Intensity = Target.Indirect_Light_Intensity;
+		}
+
+		bInitialized = true;
+	}
 }
 
 void FTODSystem::FindComponents(ATODManager* Owner)
@@ -135,7 +201,36 @@ void FTODSystem::FindComponents(ATODManager* Owner)
 			Owner->MoonGlowMesh->CreateAndSetMaterialInstanceDynamic(0);
 	}
 
-	// 컴포넌트가 교체되었을 수 있으므로, 적용 캐시를 무효화해 다음 UpdateTOD에서 전체 재적용되게 한다.
+	// Sun drives the sky atmosphere (light index 0); the Moon must not, otherwise the night sky
+	// scattering is computed from the moon ("red moon"). Only touch the flags when they differ,
+	// so this never re-creates the light proxy unless something actually changes.
+	if (IsValid(Owner->SunLightComponent))
+	{
+		if (!Owner->SunLightComponent->bAtmosphereSunLight)
+		{
+			Owner->SunLightComponent->SetAtmosphereSunLight(true);
+		}
+		if (Owner->SunLightComponent->AtmosphereSunLightIndex != 0)
+		{
+			Owner->SunLightComponent->SetAtmosphereSunLightIndex(0);
+		}
+	}
+	if (IsValid(Owner->MoonLightComponent) && Owner->MoonLightComponent->bAtmosphereSunLight)
+	{
+		Owner->MoonLightComponent->SetAtmosphereSunLight(false);
+	}
+
+	FoundComponentMask = ComputeComponentMask(Owner);
+	bComponentsSearched = true;
+
+	// Components may have been replaced, and FindComponents runs at the start of every bake:
+	// drop both caches so the next UpdateTOD re-evaluates and re-applies everything.
+	InvalidateEvaluationCache();
+}
+
+void FTODSystem::InvalidateEvaluationCache()
+{
+	bEvaluationCacheDirty = true;
 	AppliedState.ResetAll();
 }
 
@@ -249,64 +344,14 @@ FQuat FTODSystem::CalculatePivotRotation(
 	return AzimuthOffsetRotation * TimeBasedRotation;
 }
 
-void FTODSystem::UpdateState(ATODManager* Owner, float CurrentTime)
-{
-	if (!Owner) return;
-
-	const float SafeTime = NormalizeTime(CurrentTime);
-
-	float DawnStart = Owner->CalculatedSunriseTime - Owner->TransitionDuration;
-	float SunriseEnd = Owner->CalculatedSunriseTime + Owner->TransitionDuration;
-
-	float SunsetStart = Owner->CalculatedSunsetTime - Owner->TransitionDuration;
-	float DuskEnd = Owner->CalculatedSunsetTime + Owner->TransitionDuration;
-
-	// 경과시간 계산을 위한 세그먼트 시작 시간
-	float SegmentStart;
-
-	if (SafeTime >= DawnStart && SafeTime < Owner->CalculatedSunriseTime)
-	{
-		SegmentStart = DawnStart;
-	}
-	else if (SafeTime >= Owner->CalculatedSunriseTime && SafeTime < SunriseEnd)
-	{
-		SegmentStart = Owner->CalculatedSunriseTime;
-	}
-	else if (SafeTime >= SunriseEnd && SafeTime < SunsetStart)
-	{
-		SegmentStart = SunriseEnd;
-	}
-	else if (SafeTime >= SunsetStart && SafeTime < Owner->CalculatedSunsetTime)
-	{
-		SegmentStart = SunsetStart;
-	}
-	else if (SafeTime >= Owner->CalculatedSunsetTime && SafeTime < DuskEnd)
-	{
-		SegmentStart = Owner->CalculatedSunsetTime;
-	}
-	else
-	{
-		SegmentStart = DuskEnd;
-	}
-
-	// 정규화 후 경과시간 계산.
-	float Elapsed = SafeTime - NormalizeTime(SegmentStart);
-	if (Elapsed < 0.0f) Elapsed += 24.0f;
-
-	Owner->StateBlendAlpha = FMath::Clamp(
-		Elapsed / FMath::Max(Owner->TransitionDuration, KINDA_SMALL_NUMBER),
-		0.0f, 1.0f);
-}
-
 void FTODSystem::UpdateTOD(ATODManager* Owner, float CurrentTime)
 {
 	if (!Owner || Owner->TOD_DataArray.Num() == 0) return;
 
 	Owner->CurrentSystemTime = CurrentTime;
-	UpdateState(Owner, CurrentTime);
 
 	// 데디케이티드 서버는 렌더링하지 않으므로 커브 평가/PPV 블렌딩/라이트 Set 등
-	// 시각 갱신은 건너뛴다. CurrentSystemTime과 상태(StateBlendAlpha 등)는 위에서 이미 갱신됨.
+	// 시각 갱신은 건너뛴다. CurrentSystemTime은 위에서 이미 갱신됨.
 	if (Owner->GetNetMode() == NM_DedicatedServer)
 	{
 		return;
@@ -326,35 +371,17 @@ void FTODSystem::UpdateTOD(ATODManager* Owner, float CurrentTime)
 		bWasVisuallyOverridden = false;
 	}
 
-	if (
-		!IsValid(Owner->SunLightComponent) ||
-		!IsValid(Owner->MoonLightComponent) ||
-		!IsValid(Owner->SkyLightComponent) ||
-		!IsValid(Owner->FogComponent) ||
-		!IsValid(Owner->SkyAtmosphereComponent) ||
-		!IsValid(Owner->SkyDomeMesh) ||
-		!IsValid(Owner->MoonMesh) ||
-		!IsValid(Owner->PivotSunMoonComponent)
-		)
+	// Only search when never searched, or when a previously found component became invalid
+	// (e.g. replaced by BP reinstancing). Components the user removed on purpose no longer
+	// trigger a search (and a full re-apply) every frame.
+	if (!bComponentsSearched || (ComputeComponentMask(Owner) & FoundComponentMask) != FoundComponentMask)
 	{
 		FindComponents(Owner);
 	}
 
 	Owner->ApplyPPVBlending(CurrentTime);
 
-	bool bTimeJumped = false;
-	if (Owner->LastEvaluatedTime >= 0.0f)
-	{
-		float LastSafe = NormalizeTime(Owner->LastEvaluatedTime);
-		float CurrSafe = NormalizeTime(CurrentTime);
-		// 시간이 1시간 이상 튀면(24->0 순환 등) Temporal 캐시를 비우기 위한 플래그
-		if (FMath::Abs(CurrSafe - LastSafe) > 1.0f)
-		{
-			bTimeJumped = true;
-		}
-	}
-
-	if (!FMath::IsNearlyEqual(Owner->LastEvaluatedTime, CurrentTime, 0.001f))
+	if (bEvaluationCacheDirty || !FMath::IsNearlyEqual(Owner->LastEvaluatedTime, CurrentTime, EvalTimeTolerance))
 	{
 		Owner->GetTODSettingsAtTime(
 			CurrentTime,
@@ -365,6 +392,7 @@ void FTODSystem::UpdateTOD(ATODManager* Owner, float CurrentTime)
 			Owner->CachedAtmos
 		);
 		Owner->LastEvaluatedTime = CurrentTime;
+		bEvaluationCacheDirty = false;
 	}
 
 	const FTODSunMoonSettings& Sun = Owner->CachedSun;
@@ -405,34 +433,13 @@ void FTODSystem::UpdateTOD(ATODManager* Owner, float CurrentTime)
 	// Sun
 	if (IsValid(Owner->SunLightComponent))
 	{
-		if (!Owner->SunLightComponent->bAtmosphereSunLight)
-		{
-			//Owner->SunLightComponent->SetAtmosphereSunLight(true);
-			Owner->SunLightComponent->MarkRenderStateDirty();
-		}
-
-		Owner->SunLightComponent->SetIntensity(Sun.Intensity);
-		Owner->SunLightComponent->SetLightColor(Sun.Light_Color);
-		Owner->SunLightComponent->SetLightSourceAngle(Sun.Source_Angle);
-		Owner->SunLightComponent->SetLightSourceSoftAngle(Sun.Source_Soft_Angle);
-		Owner->SunLightComponent->SetIndirectLightingIntensity(Sun.Indirect_Light_Intensity);
+		ApplyDirectionalLight(Owner->SunLightComponent, Sun, AppliedState.Sun, AppliedState.bSunInitialized);
 	}
 
 	// Moon
 	if (IsValid(Owner->MoonLightComponent))
 	{
-		// 달의 대기 산란 영향 차단 (붉은 달 방지)
-		if (Owner->MoonLightComponent->bAtmosphereSunLight)
-		{
-			Owner->bCachedMoonAtmosphere = Owner->MoonLightComponent->bAtmosphereSunLight;
-			Owner->MoonLightComponent->MarkRenderStateDirty();
-		}
-
-		Owner->MoonLightComponent->SetIntensity(Moon.Intensity);
-		Owner->MoonLightComponent->SetLightColor(Moon.Light_Color);
-		Owner->MoonLightComponent->SetLightSourceAngle(Moon.Source_Angle);
-		Owner->MoonLightComponent->SetLightSourceSoftAngle(Moon.Source_Soft_Angle);
-		Owner->MoonLightComponent->SetIndirectLightingIntensity(Moon.Indirect_Light_Intensity);
+		ApplyDirectionalLight(Owner->MoonLightComponent, Moon, AppliedState.Moon, AppliedState.bMoonInitialized);
 	}
 
 	// Sky Light

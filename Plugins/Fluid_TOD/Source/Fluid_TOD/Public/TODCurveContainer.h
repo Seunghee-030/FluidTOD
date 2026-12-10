@@ -6,7 +6,7 @@
 #include "TOD_Types.h"
 #include "TODCurveContainer.generated.h"
 
-// TOD 커브 5종을 하나로 묶는 컨테이너.
+// Container that groups the five baked TOD curve sets (Sun, Moon, SkyLight, Fog, SkyAtmosphere).
 UCLASS(EditInlineNew, DefaultToInstanced, BlueprintType)
 class FLUID_TOD_API UTODCurveContainer : public UObject
 {

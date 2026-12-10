@@ -3,6 +3,10 @@
 #include "TODCurveEvaluator.h"
 #include "TODManager.h"
 #include "TODCurveFunctionLibrary.h"
+#include "Curves/RichCurve.h"
+#include "Engine/PostProcessVolume.h"
+#include "Engine/World.h"
+#include "Components/PostProcessComponent.h"
 
 #if WITH_EDITOR
 #include "Editor.h"
@@ -35,6 +39,8 @@ namespace
 		return Default;
 	}
 
+	// Only valid when the first canonical slot is the 0h slot: duplicates it at 24h so the
+	// curve closes the day on itself. Without a 0h slot use AddCircularBoundaryKeys instead.
 	void AddTwentyFourBoundaryFromEarliest(TArray<FTODMasterData>& DataArray)
 	{
 		if (DataArray.Num() == 0) return;
@@ -44,6 +50,43 @@ namespace
 		FTODMasterData BoundaryData = DataArray[0];
 		BoundaryData.Time = TODHours;
 		DataArray.Add(BoundaryData);
+	}
+
+	// Canonical data is normalized to [0, 24) and sorted, so a 0h slot is always first.
+	bool HasZeroHourSlot(const TArray<FTODMasterData>& Canonical)
+	{
+		return Canonical.Num() > 0 && FMath::IsNearlyEqual(Canonical[0].Time, 0.0f, TODBoundaryTolerance);
+	}
+
+	// Weight of the FIRST slot at midnight when wrapping from the last slot (tL) to the first slot (tF + 24h).
+	float ComputeMidnightWrapAlpha(float FirstTime, float LastTime)
+	{
+		const float BeforeMidnight = TODHours - LastTime;
+		const float Denominator = BeforeMidnight + FirstTime;
+		return (Denominator > KINDA_SMALL_NUMBER) ? FMath::Clamp(BeforeMidnight / Denominator, 0.0f, 1.0f) : 0.0f;
+	}
+
+	// Value the curve should have at 0h / 24h when there is no 0h slot: linear interpolation
+	// across midnight between the last slot and the first slot of the next day.
+	float ComputeMidnightWrapValue(float FirstValue, float LastValue, float FirstTime, float LastTime)
+	{
+		return FMath::Lerp(LastValue, FirstValue, ComputeMidnightWrapAlpha(FirstTime, LastTime));
+	}
+
+	// Adds the virtual 0h and 24h keys (same value) to a curve baked from data without a 0h slot.
+	void AddCircularBoundaryKeys(FRichCurve* Rich, float FirstTime, float LastTime)
+	{
+		if (!Rich || Rich->GetNumKeys() == 0) return;
+
+		const float WrapValue = ComputeMidnightWrapValue(Rich->Eval(FirstTime), Rich->Eval(LastTime), FirstTime, LastTime);
+
+		const FKeyHandle ZeroHandle = Rich->AddKey(0.0f, WrapValue);
+		Rich->SetKeyInterpMode(ZeroHandle, RCIM_Linear);
+		const FKeyHandle EndHandle = Rich->AddKey(TODHours, WrapValue);
+		Rich->SetKeyInterpMode(EndHandle, RCIM_Linear);
+
+		Rich->PreInfinityExtrap = RCCE_Cycle;
+		Rich->PostInfinityExtrap = RCCE_Cycle;
 	}
 
 	TArray<FTODMasterData> BuildCanonicalTODData(
@@ -208,6 +251,52 @@ namespace
 
 		Rich->DeleteKey(PadAfterHandle);
 		Rich->DeleteKey(PadBeforeHandle);
+	}
+
+	// Source PPVs are user actors: only write when the value actually differs, and record the
+	// change for undo in editor worlds. Never called per frame (bake / cache rebuild only).
+	void SetSourcePPVBlendWeight(APostProcessVolume* PPV, float NewWeight)
+	{
+		if (!PPV || PPV->BlendWeight == NewWeight) return;
+
+#if WITH_EDITOR
+		const UWorld* World = PPV->GetWorld();
+		if (!World || !World->IsGameWorld())
+		{
+			PPV->Modify();
+		}
+#endif
+		PPV->BlendWeight = NewWeight;
+	}
+
+	// Post process materials are cross-faded instead of snapped: Prev contributes (1 - Alpha) * Weight,
+	// Next contributes Alpha * Weight (merged when both volumes use the same blendable).
+	void BlendWeightedBlendables(FPostProcessSettings& Out, const FPostProcessSettings& Prev, const FPostProcessSettings& Next, float Alpha)
+	{
+		TArray<FWeightedBlendable>& OutArray = Out.WeightedBlendables.Array;
+		OutArray.Reset();
+
+		auto AddScaled = [&OutArray](const FWeightedBlendables& Source, float Scale)
+			{
+				for (const FWeightedBlendable& Blendable : Source.Array)
+				{
+					if (!Blendable.Object || Blendable.Weight <= 0.0f) continue;
+
+					const float ScaledWeight = Blendable.Weight * Scale;
+					if (FWeightedBlendable* Existing = OutArray.FindByPredicate(
+						[&Blendable](const FWeightedBlendable& Entry) { return Entry.Object == Blendable.Object; }))
+					{
+						Existing->Weight += ScaledWeight;
+					}
+					else
+					{
+						OutArray.Add(FWeightedBlendable(ScaledWeight, Blendable.Object));
+					}
+				}
+			};
+
+		AddScaled(Prev.WeightedBlendables, 1.0f - Alpha);
+		AddScaled(Next.WeightedBlendables, Alpha);
 	}
 
 	void ApplyPPVCompensation(ATODManager* Owner, float CurrentTime)
@@ -396,7 +485,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 {
 	if (!Owner || !IsValid(Owner->RuntimePPVComponent)) return;
 
-	Owner->CachedPPVBlendData.RemoveAll([](const FTODPPVEntry& Entry) { return !IsValid(Entry.PPV); });
+	Owner->CachedPPVBlendData.RemoveAll([](const FTODPPVEntry& Entry) { return !Entry.PPV.IsValid(); });
 	const TArray<FTODPPVEntry>& ValidPPVs = Owner->CachedPPVBlendData;
 
 	const int32 Num = ValidPPVs.Num();
@@ -409,27 +498,22 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 		return;
 	}
 
-	for (const FTODPPVEntry& Data : ValidPPVs)
-	{
-		if (!IsValid(Data.PPV)) continue;
+	// Source PPVs are read-only here. Their BlendWeight is zeroed once in RebuildPPVCache (bake),
+	// not written every frame.
 
-		Data.PPV->bEnabled = true;
-		Data.PPV->bUnbound = true;
-		Data.PPV->Priority = 1.0f;
-		Data.PPV->BlendWeight = 0.0f;
-	}
-
-	// PPV 1개뿐 일 때.
+	// PPV 1개뿐 일 때: full copy (keeps every setting), then compensation curves.
 	if (Num == 1)
 	{
-		APostProcessVolume* OnlyPPV = ValidPPVs[0].PPV;
-		if (!IsValid(OnlyPPV)) return;
+		const APostProcessVolume* OnlyPPV = ValidPPVs[0].PPV.Get();
+		if (!OnlyPPV) return;
 
 		Owner->RuntimePPVComponent->bEnabled = true;
 		Owner->RuntimePPVComponent->bUnbound = true;
 		Owner->RuntimePPVComponent->Priority = 1.0f;
 		Owner->RuntimePPVComponent->BlendWeight = 1.0f;
 		Owner->RuntimePPVComponent->Settings = OnlyPPV->Settings;
+
+		ApplyPPVCompensation(Owner, CurrentTime);
 		return;
 	}
 
@@ -454,6 +538,7 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 		NextIndex = 0;
 	}
 
+	// The cache has no 24h entry, so midnight is crossed by wrapping Range/Elapsed below.
 	float PrevTime = ValidPPVs[PrevIndex].Time;
 	float NextTime = ValidPPVs[NextIndex].Time;
 
@@ -463,22 +548,23 @@ void FTODCurveEvaluator::ApplyPPVBlending(ATODManager* Owner, float CurrentTime)
 	float Elapsed = SafeTime - PrevTime;
 	while (Elapsed < 0.0f) Elapsed += TODHours;
 
-	const float RawAlpha = FMath::Clamp(Elapsed / Range, 0.0f, 1.0f);
+	const float Alpha = FMath::Clamp(Elapsed / Range, 0.0f, 1.0f);
 
-	const float Alpha = RawAlpha;
+	const APostProcessVolume* PrevPPV = ValidPPVs[PrevIndex].PPV.Get();
+	const APostProcessVolume* NextPPV = ValidPPVs[NextIndex].PPV.Get();
 
-	APostProcessVolume* PrevPPV = ValidPPVs[PrevIndex].PPV;
-	APostProcessVolume* NextPPV = ValidPPVs[NextIndex].PPV;
-
-	if (!IsValid(PrevPPV) || !IsValid(NextPPV)) return;
+	if (!PrevPPV || !NextPPV) return;
 
 	Owner->RuntimePPVComponent->bEnabled = true;
 	Owner->RuntimePPVComponent->bUnbound = true;
 	Owner->RuntimePPVComponent->Priority = 1.0f;
 	Owner->RuntimePPVComponent->BlendWeight = 1.0f;
 
-	// 초기화
-	Owner->RuntimePPVComponent->Settings = FPostProcessSettings();
+	// Start from a full copy of the nearer volume so every setting that is not interpolated below
+	// (exposure method, LUT, GI/reflection method, bloom method, ...) is kept instead of being reset
+	// to engine defaults. Non-interpolated values switch at Alpha = 0.5.
+	Owner->RuntimePPVComponent->Settings = (Alpha < 0.5f) ? PrevPPV->Settings : NextPPV->Settings;
+	BlendWeightedBlendables(Owner->RuntimePPVComponent->Settings, PrevPPV->Settings, NextPPV->Settings, Alpha);
 
 #define LERP_PPV(Prop) \
 	{ \
@@ -656,14 +742,40 @@ void FTODCurveEvaluator::RebuildPPVCache(ATODManager* Owner)
 {
 	if (!Owner) return;
 
-	TArray<FTODMasterData> Canonical = BuildCanonicalTODData(Owner->TOD_DataArray, /*bRequireValidPPV=*/true);
-	AddTwentyFourBoundaryFromEarliest(Canonical);
+	// No 24h boundary entry here: ApplyPPVBlending wraps around midnight on its own, and a
+	// single PPV must take the Num == 1 full-copy path.
+	const TArray<FTODMasterData> Canonical = BuildCanonicalTODData(Owner->TOD_DataArray, /*bRequireValidPPV=*/true);
 
 	TArray<FTODPPVEntry> ValidPPVs;
 	ValidPPVs.Reserve(Canonical.Num());
 	for (const FTODMasterData& Data : Canonical)
 	{
-		ValidPPVs.Add(FTODPPVEntry{ Data.Time, Data.PPV });
+		FTODPPVEntry Entry;
+		Entry.Time = Data.Time;
+		Entry.PPV = Data.PPV.Get();
+		ValidPPVs.Add(Entry);
+	}
+
+	// Volumes that were used by a slot but no longer are: give them back their default weight
+	// (only if they still carry the 0 weight we set), so they do not stay as "dead" volumes.
+	for (const FTODPPVEntry& OldEntry : Owner->CachedPPVBlendData)
+	{
+		APostProcessVolume* OldPPV = OldEntry.PPV.Get();
+		if (!OldPPV) continue;
+
+		const bool bStillUsed = ValidPPVs.ContainsByPredicate(
+			[OldPPV](const FTODPPVEntry& Entry) { return Entry.PPV.Get() == OldPPV; });
+		if (!bStillUsed && OldPPV->BlendWeight == 0.0f)
+		{
+			SetSourcePPVBlendWeight(OldPPV, 1.0f);
+		}
+	}
+
+	// Slot volumes are only data sources: the blended result is rendered by RuntimePPVComponent,
+	// so the sources must not contribute on their own. Written only when different.
+	for (const FTODPPVEntry& Entry : ValidPPVs)
+	{
+		SetSourcePPVBlendWeight(Entry.PPV.Get(), 0.0f);
 	}
 
 	Owner->CachedPPVBlendData = MoveTemp(ValidPPVs);
@@ -671,7 +783,16 @@ void FTODCurveEvaluator::RebuildPPVCache(ATODManager* Owner)
 
 void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 {
-	if (!Owner || !Owner->CurveData)
+	if (!Owner)
+	{
+		return;
+	}
+
+	// Curves are about to change: the next UpdateTOD must re-evaluate even at the same time.
+	// (FindComponents() below also calls FTODSystem::InvalidateEvaluationCache().)
+	Owner->LastEvaluatedTime = -1.0f;
+
+	if (!Owner->CurveData)
 	{
 		return;
 	}
@@ -699,7 +820,15 @@ void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 		BuildCanonicalTODData(Owner->TOD_DataArray, false, &DroppedNames);
 	if (SortedCopy.Num() == 0) return;
 
-	AddTwentyFourBoundaryFromEarliest(SortedCopy);
+	// With a 0h slot the day is closed by copying it to 24h (unchanged behaviour).
+	// Without one, virtual 0h/24h keys are interpolated across midnight after the slot keys are added.
+	const bool bHasZeroHour = HasZeroHourSlot(SortedCopy);
+	const float FirstSlotTime = SortedCopy[0].Time;
+	const float LastSlotTime = SortedCopy.Last().Time;
+	if (bHasZeroHour)
+	{
+		AddTwentyFourBoundaryFromEarliest(SortedCopy);
+	}
 
 #if WITH_EDITOR
 	if (DroppedNames.Num() > 0)
@@ -766,6 +895,15 @@ void FTODCurveEvaluator::BakeTODCurves(ATODManager* Owner)
 		UTODCurveFunctionLibrary::AddKeyToRuntimeColorCurve(Owner->CurveData->SkyAtmosphereCurves.MieScatteringColorCurve, T, Data.SkyAtmosphere_Settings.Mie_Scattering_Color);
 		UTODCurveFunctionLibrary::AddKeyToRuntimeColorCurve(Owner->CurveData->SkyAtmosphereCurves.AbsorptionColorCurve, T, Data.SkyAtmosphere_Settings.Absorption_Color);
 		UTODCurveFunctionLibrary::AddKeyToRuntimeColorCurve(Owner->CurveData->SkyAtmosphereCurves.SkyLuminanceFactorCurve, T, Data.SkyAtmosphere_Settings.Sky_Luminance_Factor);
+	}
+
+	if (!bHasZeroHour)
+	{
+		for (FRuntimeFloatCurve* Curve : FloatCurves) { AddCircularBoundaryKeys(Curve->GetRichCurve(), FirstSlotTime, LastSlotTime); }
+		for (FRuntimeCurveLinearColor* Curve : ColorCurves)
+		{
+			for (int32 i = 0; i < 4; ++i) { AddCircularBoundaryKeys(&Curve->ColorCurves[i], FirstSlotTime, LastSlotTime); }
+		}
 	}
 
 	// InterpMode 복원
@@ -919,10 +1057,19 @@ namespace
 	using FTODFieldSetter = TFunction<void(FTODMasterData&, float)>;
 	using FTODFieldGetter = TFunction<float(const FTODMasterData&)>;
 
+	// Returns true when Bake writes a forced 0 for this (slot, curve) instead of the slot value
+	// (e.g. Sun intensity of a MoonOnly slot). Such keys must never be written back to the data.
+	using FTODFieldMask = bool(*)(const FTODMasterData&);
+
+	bool NeverMasked(const FTODMasterData&) { return false; }
+	bool MaskedWhenMoonOnly(const FTODMasterData& D) { return D.ActiveLightMode == ETODDirectionalLightType::MoonOnly; }
+	bool MaskedWhenSunOnly(const FTODMasterData& D) { return D.ActiveLightMode == ETODDirectionalLightType::SunOnly; }
+
 	struct FTODFloatBinding
 	{
 		FTODFieldSetter Setter;
 		FTODFieldGetter Getter;
+		FTODFieldMask IsMasked = &NeverMasked;
 	};
 
 	using FTODColorSetter = TFunction<void(FTODMasterData&, FLinearColor)>;
@@ -934,24 +1081,25 @@ namespace
 		FTODColorGetter Getter;
 	};
 
-	// GetAllFloatCurves()와 정확히 같은 순서. (Sun 4, Moon 8, SkyLight 5, Fog 2, SkyAtmosphere 3)
+	// Same order as GetAllFloatCurves() (Sun 4, Moon 8, SkyLight 5, Fog 2, SkyAtmosphere 3).
+	// IsMasked must mirror the ActiveLightMode masking done in BakeTODCurves.
 	const TArray<FTODFloatBinding>& GetFloatBindings()
 	{
 		static const TArray<FTODFloatBinding> Bindings = {
 			// Sun
-			{ [](FTODMasterData& D, float V) { D.Sun_Settings.Intensity = V; }, [](const FTODMasterData& D) { return D.Sun_Settings.Intensity; } },
+			{ [](FTODMasterData& D, float V) { D.Sun_Settings.Intensity = V; }, [](const FTODMasterData& D) { return D.Sun_Settings.Intensity; }, &MaskedWhenMoonOnly },
 			{ [](FTODMasterData& D, float V) { D.Sun_Settings.Source_Angle = V; }, [](const FTODMasterData& D) { return D.Sun_Settings.Source_Angle; } },
 			{ [](FTODMasterData& D, float V) { D.Sun_Settings.Source_Soft_Angle = V; }, [](const FTODMasterData& D) { return D.Sun_Settings.Source_Soft_Angle; } },
 			{ [](FTODMasterData& D, float V) { D.Sun_Settings.Indirect_Light_Intensity = V; }, [](const FTODMasterData& D) { return D.Sun_Settings.Indirect_Light_Intensity; } },
 			// Moon
-			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Intensity = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Intensity; } },
+			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Intensity = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Intensity; }, &MaskedWhenSunOnly },
 			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Source_Angle = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Source_Angle; } },
 			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Source_Soft_Angle = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Source_Soft_Angle; } },
 			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Indirect_Light_Intensity = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Indirect_Light_Intensity; } },
-			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Moon_Source_Scale = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Moon_Source_Scale; } },
-			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Moon_Source_Emissive_Intensity = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Moon_Source_Emissive_Intensity; } },
-			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Moon_Glow_Scale = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Moon_Glow_Scale; } },
-			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Moon_Glow_Emissive_Intensity = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Moon_Glow_Emissive_Intensity; } },
+			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Moon_Source_Scale = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Moon_Source_Scale; }, &MaskedWhenSunOnly },
+			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Moon_Source_Emissive_Intensity = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Moon_Source_Emissive_Intensity; }, &MaskedWhenSunOnly },
+			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Moon_Glow_Scale = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Moon_Glow_Scale; }, &MaskedWhenSunOnly },
+			{ [](FTODMasterData& D, float V) { D.Moon_Settings.Moon_Glow_Emissive_Intensity = V; }, [](const FTODMasterData& D) { return D.Moon_Settings.Moon_Glow_Emissive_Intensity; }, &MaskedWhenSunOnly },
 			// SkyLight
 			{ [](FTODMasterData& D, float V) { D.SkyLight_Settings.Sky_Light_Intensity = V; }, [](const FTODMasterData& D) { return D.SkyLight_Settings.Sky_Light_Intensity; } },
 			{ [](FTODMasterData& D, float V) { D.SkyLight_Settings.Sky_Indirect_Lighting_Intensity = V; }, [](const FTODMasterData& D) { return D.SkyLight_Settings.Sky_Indirect_Lighting_Intensity; } },
@@ -1031,9 +1179,60 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 	if (!Owner || !CurveData) return;
 
 	TArray<FTODMasterData> Canonical = BuildCanonicalTODData(Owner->TOD_DataArray, false);
-	AddTwentyFourBoundaryFromEarliest(Canonical);
-
 	if (Canonical.Num() == 0) return;
+
+	// The expected key layout must match BakeTODCurves exactly:
+	//  - with a 0h slot:    [0h, ..., tLast, 24h (copy of 0h)]
+	//  - without a 0h slot: [0h (virtual), tFirst, ..., tLast, 24h (virtual)]
+	// Virtual keys have no backing slot: they are never written back and are recomputed from
+	// the first/last slot keys, so editing a curve without a 0h slot is no longer rejected.
+	const bool bHasZeroHour = HasZeroHourSlot(Canonical);
+	const float FirstSlotTime = Canonical[0].Time;
+	const float LastSlotTime = Canonical.Last().Time;
+
+	TArray<float> KeyTimes;
+	KeyTimes.Reserve(Canonical.Num() + 2);
+	if (bHasZeroHour)
+	{
+		AddTwentyFourBoundaryFromEarliest(Canonical);
+		for (const FTODMasterData& Data : Canonical) { KeyTimes.Add(Data.Time); }
+	}
+	else
+	{
+		KeyTimes.Add(0.0f);
+		for (const FTODMasterData& Data : Canonical) { KeyTimes.Add(Data.Time); }
+		KeyTimes.Add(TODHours);
+	}
+
+	const int32 NumKeys = KeyTimes.Num();
+	auto IsVirtualKey = [bHasZeroHour, NumKeys](int32 KeyIdx)
+		{
+			return !bHasZeroHour && (KeyIdx == 0 || KeyIdx == NumKeys - 1);
+		};
+
+	// Rewrites the virtual 0h/24h keys from the (possibly edited) first/last slot keys.
+	auto RefreshVirtualBoundary = [&](FRichCurve& Rich, const TArray<TPair<float, float>>& Keys) -> bool
+		{
+			if (bHasZeroHour || Keys.Num() < 3) return false;
+
+			const float WrapValue = ComputeMidnightWrapValue(Keys[1].Value, Keys[Keys.Num() - 2].Value, FirstSlotTime, LastSlotTime);
+			const FKeyHandle FirstHandle = Rich.GetFirstKeyHandle();
+			const FKeyHandle LastHandle = Rich.GetLastKeyHandle();
+			if (!Rich.IsKeyHandleValid(FirstHandle) || !Rich.IsKeyHandleValid(LastHandle)) return false;
+
+			bool bChanged = false;
+			if (!FMath::IsNearlyEqual(Rich.GetKeyValue(FirstHandle), WrapValue, UE_SMALL_NUMBER))
+			{
+				Rich.SetKeyValue(FirstHandle, WrapValue);
+				bChanged = true;
+			}
+			if (!FMath::IsNearlyEqual(Rich.GetKeyValue(LastHandle), WrapValue, UE_SMALL_NUMBER))
+			{
+				Rich.SetKeyValue(LastHandle, WrapValue);
+				bChanged = true;
+			}
+			return bChanged;
+		};
 
 	TArray<FRuntimeFloatCurve*> FloatCurves = GetAllFloatCurves(CurveData);
 	TArray<FRuntimeCurveLinearColor*> ColorCurves = GetAllColorCurves(CurveData);
@@ -1044,38 +1243,53 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 	constexpr float FindTolerance = TODBoundaryTolerance;
 
 	bool bDataChanged = false;
+	bool bCurveAdjusted = false;
 	bool bStructureBroken = false;
 
+	// The container was just edited by the user; make sure the key fix-ups below (time snapping,
+	// masked keys, virtual boundary keys) are part of the same undo record.
+	CurveData->Modify();
+
+	// Record the slot data for undo once, right before the first write-back.
+	bool bOwnerModified = false;
+	auto ModifyOwnerOnce = [Owner, &bOwnerModified]()
+		{
+			if (!bOwnerModified)
+			{
+				Owner->Modify();
+				bOwnerModified = true;
+			}
+		};
+
 	// ===== Float 커브 =====
-	for (int32 CurveIndex = 0; CurveIndex < FloatCurves.Num(); ++CurveIndex)
+	for (int32 CurveIndex = 0; CurveIndex < FloatCurves.Num() && CurveIndex < FloatBindings.Num(); ++CurveIndex)
 	{
 		FRichCurve* Rich = FloatCurves[CurveIndex]->GetRichCurve();
 		if (!Rich) continue;
 
+		const FTODFloatBinding& Binding = FloatBindings[CurveIndex];
 		TArray<TPair<float, float>> CurrentKeys = SnapshotFloatCurve(*FloatCurves[CurveIndex]);
 
-		if (CurrentKeys.Num() != Canonical.Num())
+		if (CurrentKeys.Num() != NumKeys)
 		{
 			bStructureBroken = true;
 			continue;
 		}
 
-		// 0h/24h 경계 키 값·InterpMode 동기화
-		if (CurrentKeys.Num() >= 2 &&
-			FMath::IsNearlyEqual(Canonical[0].Time, 0.0f, TODBoundaryTolerance) &&
-			FMath::IsNearlyEqual(Canonical.Last().Time, TODHours, TODBoundaryTolerance))
+		// 0h/24h 경계 키 값·InterpMode 동기화 (real 0h slot only)
+		if (bHasZeroHour && NumKeys >= 2)
 		{
 			int32 BoundaryDataIndex = INDEX_NONE;
 			if (FindMatchingDataIndex(Owner->TOD_DataArray, 0.0f, BoundaryDataIndex))
 			{
-				const float OldValue = FloatBindings[CurveIndex].Getter(Owner->TOD_DataArray[BoundaryDataIndex]);
+				const float OldValue = Binding.Getter(Owner->TOD_DataArray[BoundaryDataIndex]);
 				ResolveBoundaryPair(Rich, CurrentKeys, OldValue);
 			}
 		}
 
-		for (int32 KeyIdx = 0; KeyIdx < CurrentKeys.Num(); ++KeyIdx)
+		for (int32 KeyIdx = 0; KeyIdx < NumKeys; ++KeyIdx)
 		{
-			const float CanonicalTime = Canonical[KeyIdx].Time;
+			const float CanonicalTime = KeyTimes[KeyIdx];
 			const float CurrentTime = CurrentKeys[KeyIdx].Key;
 			const float CurrentValue = CurrentKeys[KeyIdx].Value;
 
@@ -1085,27 +1299,55 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 				if (Rich->IsKeyHandleValid(Handle))
 				{
 					Rich->SetKeyTime(Handle, CanonicalTime);
+					bCurveAdjusted = true;
 				}
 			}
 
+			if (IsVirtualKey(KeyIdx)) continue;
+
 			int32 DataIndex = INDEX_NONE;
-			if (FindMatchingDataIndex(Owner->TOD_DataArray, CanonicalTime, DataIndex))
+			if (!FindMatchingDataIndex(Owner->TOD_DataArray, CanonicalTime, DataIndex)) continue;
+
+			FTODMasterData& Data = Owner->TOD_DataArray[DataIndex];
+
+			// Masked by ActiveLightMode: Bake forces 0 here, the slot keeps its real value.
+			// Never write the key back; put the key back to the baked 0 instead.
+			if (Binding.IsMasked(Data))
 			{
-				FloatBindings[CurveIndex].Setter(Owner->TOD_DataArray[DataIndex], CurrentValue);
-				bDataChanged = true;
+				if (!FMath::IsNearlyZero(CurrentValue))
+				{
+					const FKeyHandle Handle = Rich->FindKey(CanonicalTime, FindTolerance);
+					if (Rich->IsKeyHandleValid(Handle))
+					{
+						Rich->SetKeyValue(Handle, 0.0f);
+						bCurveAdjusted = true;
+					}
+					CurrentKeys[KeyIdx].Value = 0.0f;
+				}
+				continue;
 			}
+
+			// Only write back values that were actually edited.
+			if (FMath::IsNearlyEqual(Binding.Getter(Data), CurrentValue, UE_SMALL_NUMBER)) continue;
+
+			ModifyOwnerOnce();
+			Binding.Setter(Data, CurrentValue);
+			bDataChanged = true;
 		}
+
+		bCurveAdjusted |= RefreshVirtualBoundary(*Rich, CurrentKeys);
 	}
 
 	// ===== Color 커브 =====
-	for (int32 CurveIndex = 0; CurveIndex < ColorCurves.Num(); ++CurveIndex)
+	for (int32 CurveIndex = 0; CurveIndex < ColorCurves.Num() && CurveIndex < ColorBindings.Num(); ++CurveIndex)
 	{
+		const FTODColorBinding& Binding = ColorBindings[CurveIndex];
 		TArray<TArray<TPair<float, float>>> CurrentChannels = SnapshotColorCurve(*ColorCurves[CurveIndex]);
 
 		bool bCountMismatch = false;
 		for (int32 Ch = 0; Ch < 4; ++Ch)
 		{
-			if (CurrentChannels[Ch].Num() != Canonical.Num())
+			if (CurrentChannels[Ch].Num() != NumKeys)
 			{
 				bCountMismatch = true;
 				break;
@@ -1118,15 +1360,13 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 			continue;
 		}
 
-		// 0h/24h 경계 키 값·InterpMode 동기화
-		if (Canonical.Num() >= 2 &&
-			FMath::IsNearlyEqual(Canonical[0].Time, 0.0f, TODBoundaryTolerance) &&
-			FMath::IsNearlyEqual(Canonical.Last().Time, TODHours, TODBoundaryTolerance))
+		// 0h/24h 경계 키 값·InterpMode 동기화 (real 0h slot only)
+		if (bHasZeroHour && NumKeys >= 2)
 		{
 			int32 BoundaryDataIndex = INDEX_NONE;
 			if (FindMatchingDataIndex(Owner->TOD_DataArray, 0.0f, BoundaryDataIndex))
 			{
-				const FLinearColor OldColor = ColorBindings[CurveIndex].Getter(Owner->TOD_DataArray[BoundaryDataIndex]);
+				const FLinearColor OldColor = Binding.Getter(Owner->TOD_DataArray[BoundaryDataIndex]);
 				const float OldVals[4] = { OldColor.R, OldColor.G, OldColor.B, OldColor.A };
 
 				for (int32 Ch = 0; Ch < 4; ++Ch)
@@ -1136,9 +1376,9 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 			}
 		}
 
-		for (int32 KeyIdx = 0; KeyIdx < Canonical.Num(); ++KeyIdx)
+		for (int32 KeyIdx = 0; KeyIdx < NumKeys; ++KeyIdx)
 		{
-			const float CanonicalTime = Canonical[KeyIdx].Time;
+			const float CanonicalTime = KeyTimes[KeyIdx];
 
 			for (int32 Ch = 0; Ch < 4; ++Ch)
 			{
@@ -1151,23 +1391,35 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 					if (Rich.IsKeyHandleValid(Handle))
 					{
 						Rich.SetKeyTime(Handle, CanonicalTime);
+						bCurveAdjusted = true;
 					}
 				}
 			}
 
-			int32 DataIndex = INDEX_NONE;
-			if (FindMatchingDataIndex(Owner->TOD_DataArray, CanonicalTime, DataIndex))
-			{
-				const FLinearColor NewColor(
-					CurrentChannels[0][KeyIdx].Value,
-					CurrentChannels[1][KeyIdx].Value,
-					CurrentChannels[2][KeyIdx].Value,
-					CurrentChannels[3][KeyIdx].Value
-				);
+			if (IsVirtualKey(KeyIdx)) continue;
 
-				ColorBindings[CurveIndex].Setter(Owner->TOD_DataArray[DataIndex], NewColor);
-				bDataChanged = true;
-			}
+			int32 DataIndex = INDEX_NONE;
+			if (!FindMatchingDataIndex(Owner->TOD_DataArray, CanonicalTime, DataIndex)) continue;
+
+			FTODMasterData& Data = Owner->TOD_DataArray[DataIndex];
+			const FLinearColor NewColor(
+				CurrentChannels[0][KeyIdx].Value,
+				CurrentChannels[1][KeyIdx].Value,
+				CurrentChannels[2][KeyIdx].Value,
+				CurrentChannels[3][KeyIdx].Value
+			);
+
+			// Only write back values that were actually edited.
+			if (NewColor.Equals(Binding.Getter(Data), UE_SMALL_NUMBER)) continue;
+
+			ModifyOwnerOnce();
+			Binding.Setter(Data, NewColor);
+			bDataChanged = true;
+		}
+
+		for (int32 Ch = 0; Ch < 4; ++Ch)
+		{
+			bCurveAdjusted |= RefreshVirtualBoundary(ColorCurves[CurveIndex]->ColorCurves[Ch], CurrentChannels[Ch]);
 		}
 	}
 
@@ -1178,6 +1430,7 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 		Info.ExpireDuration = 4.0f;
 		FSlateNotificationManager::Get().AddNotification(Info);
 
+		// BakeTODCurves invalidates the evaluation cache itself.
 		Owner->BakeTODCurves();
 		Owner->UpdateTOD(Owner->GetCurrentTime());
 		Owner->UpdateMoonMeshTransform();
@@ -1185,10 +1438,16 @@ void FTODCurveEvaluator::SyncGraphEditToDataArray(ATODManager* Owner, UTODCurveC
 		return;
 	}
 
-	if (bDataChanged)
+	if (bDataChanged || bCurveAdjusted)
 	{
-		Owner->MarkPackageDirty();
-		Owner->OnTODDataChanged.Broadcast();
+		if (bDataChanged)
+		{
+			Owner->MarkPackageDirty();
+			Owner->OnTODDataChanged.Broadcast();
+		}
+
+		// Same time as before: force a re-evaluation so the edit shows immediately.
+		Owner->LastEvaluatedTime = -1.0f;
 		Owner->UpdateTOD(Owner->GetCurrentTime());
 		Owner->UpdateMoonMeshTransform();
 		Owner->ForceViewportRedraw();

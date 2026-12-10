@@ -89,9 +89,13 @@ namespace
 		}
 		else if (MinTime > 0.0f && MaxTime < 24.0f)
 		{
-			const float BlendedValue = (RichCurve.Eval(MinTime) + RichCurve.Eval(MaxTime)) * 0.5f;
-			RichCurve.AddKey(0.0f, BlendedValue);
-			RichCurve.AddKey(24.0f, BlendedValue);
+			// No key at either end: interpolate across midnight from the last key (MaxTime)
+			// to the first key of the next day (MinTime + 24h), instead of a plain average.
+			const float BeforeMidnight = 24.0f - MaxTime;
+			const float Alpha = BeforeMidnight / (BeforeMidnight + MinTime);
+			const float WrapValue = FMath::Lerp(RichCurve.Eval(MaxTime), RichCurve.Eval(MinTime), Alpha);
+			RichCurve.AddKey(0.0f, WrapValue);
+			RichCurve.AddKey(24.0f, WrapValue);
 		}
 
 		RichCurve.PreInfinityExtrap = RCCE_Cycle;
